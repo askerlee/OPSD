@@ -12,7 +12,7 @@ accelerate launch \
     --gradient_accumulation_steps 2 \
     --output_dir "${OPSD_OUTPUT_DIR:-/data/shaohua/opsd/}" \
     --run_config qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005 \
-    --num_train_epochs 30 \
+    --max_steps "${OPSD_MAX_STEPS:-150}" \
     --max_completion_length 1024 \
     --save_steps 25 \
     --logging_steps 2 \

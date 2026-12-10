@@ -1,24 +1,36 @@
 #!/bin/bash
+set -e
 
-BASE_MODEL="/data0/shared/Qwen3-1.7B"
-EXP_DIR="/data1/opsd/qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+BASE_MODEL="${BASE_MODEL:-Qwen/Qwen3-1.7B}"
+EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005}"
+TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
+VAL_N="${VAL_N:-12}"
 
-# evaluate base model performance
-NCCL_P2P_DISABLE=1 CUDA_VISIBLE_DEVICES=0,1,2,3 python evaluate_math.py \
-    --base_model "$BASE_MODEL" \
-    --dataset "aime24" \
-    --val_n 12 \
-    --temperature 1.0 \
-    --tensor_parallel_size 4
-wait 
-
-# after trained, evaluate the performance of the trained model. 
-for step in 25 50 75 100; do
-    NCCL_P2P_DISABLE=1 CUDA_VISIBLE_DEVICES=0,1,2,3 python evaluate_math.py \
+evaluate() {
+    if [[ -n "${NUM_SAMPLES:-}" ]]; then
+        set -- --num_samples "$NUM_SAMPLES" "$@"
+    fi
+    NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}" python "$SCRIPT_DIR/evaluate_math.py" \
         --base_model "$BASE_MODEL" \
-        --dataset "aime24" \
-        --val_n 12 \
+        --dataset aime24 \
+        --val_n "$VAL_N" \
         --temperature 1.0 \
-        --tensor_parallel_size 4 \
-        --checkpoint_dir "$EXP_DIR/checkpoint-$step"
+        --tensor_parallel_size "$TENSOR_PARALLEL_SIZE" \
+        "$@"
+}
+
+if (( $# == 0 )); then
+    set -- 25 50 75 100
+fi
+
+evaluate
+for step in "$@"; do
+    checkpoint="$EXP_DIR/checkpoint-$step"
+    if [[ ! -f "$checkpoint/adapter_config.json" ]] ||
+       [[ ! -f "$checkpoint/adapter_model.safetensors" && ! -f "$checkpoint/adapter_model.bin" ]]; then
+        printf 'Skipping checkpoint without a complete LoRA adapter: %s\n' "$checkpoint" >&2
+        continue
+    fi
+    evaluate --checkpoint_dir "$checkpoint"
 done

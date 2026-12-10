@@ -13,6 +13,7 @@ exec > "pbs-${PBS_JOBID}.out" 2> "pbs-${PBS_JOBID}.err"
 
 source "$HOME/miniconda3/etc/profile.d/conda.sh" || exit 1
 conda activate opsd || exit 1
+module load "${OPSD_CUDA_MODULE:-cuda/12.8}" || exit 1
 
 set -x
 exec bash scripts/run_opsd_1b.sh

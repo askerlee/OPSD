@@ -31,10 +31,11 @@ conda env create -f environment.yml
 conda activate opsd
 ```
 
+On Linux x86-64, the environment installs the FlashAttention 2.8.3 wheel for Python 3.10 and PyTorch 2.8 with CUDA 12. For a different PyTorch or CUDA build, check the [FlashAttention releases page](https://github.com/Dao-AILab/flash-attention/releases) for a matching wheel. To build from source, install PyTorch and make the CUDA toolkit available first, then run:
+
 ```bash
-pip install flash-attn==2.8.3 --no-build-isolation
+python -m pip install flash-attn==2.8.3 --no-build-isolation
 ```
-If you encounter difficulties installing flash-attn, you can check the version matching your CUDA and PyTorch versions from the [flash-attention releases page](https://github.com/Dao-AILab/flash-attention/releases).
 
 The code uses `trl`'s experimental GOLD trainer as a base.
 

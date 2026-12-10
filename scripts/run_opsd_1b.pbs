@@ -3,9 +3,10 @@
 #PBS -q normal
 #PBS -P 11610002
 #PBS -l select=1:ngpus=4
-#PBS -l walltime=4:00:00
+#PBS -l walltime=2:00:00
 
 export PYTHONUNBUFFERED=1
+export OPSD_OUTPUT_DIR=output/
 
 cd "$PBS_O_WORKDIR" || exit 1
 exec > "pbs-${PBS_JOBID}.out" 2> "pbs-${PBS_JOBID}.err"

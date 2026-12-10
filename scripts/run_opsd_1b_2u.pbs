@@ -1,0 +1,18 @@
+#!/bin/bash
+#PBS -N opsd_1b
+#PBS -q normal
+#PBS -P 11610002
+#PBS -l select=1:ngpus=2
+#PBS -l walltime=4:00:00
+
+export PYTHONUNBUFFERED=1
+export OPSD_OUTPUT_DIR=output/
+
+cd "$PBS_O_WORKDIR" || exit 1
+exec > "pbs-${PBS_JOBID}.out" 2> "pbs-${PBS_JOBID}.err"
+
+source "$HOME/miniconda3/etc/profile.d/conda.sh" || exit 1
+conda activate opsd || exit 1
+
+set -x
+exec bash scripts/run_opsd_1b_2u.sh

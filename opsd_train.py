@@ -1,3 +1,4 @@
+import argparse
 import os
 import wandb
 
@@ -18,6 +19,33 @@ from dataclasses import dataclass, field
 
 # Enable logging in a Hugging Face Space
 os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
+
+
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    if value.lower() in ("yes", "true", "t", "y", "1"):
+        return True
+    if value.lower() in ("no", "false", "f", "n", "0"):
+        return False
+    raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
+class OPSDArgumentParser(TrlParser):
+    @staticmethod
+    def _parse_dataclass_field(parser, dataclass_field):
+        if dataclass_field.name == "teacher_reference_noise":
+            parser.add_argument(
+                "--teacher_reference_noise",
+                "--teacher-reference-noise",
+                type=str2bool,
+                nargs="?",
+                const=True,
+                default=False,
+                help=dataclass_field.metadata["help"],
+            )
+        else:
+            TrlParser._parse_dataclass_field(parser, dataclass_field)
 
 
 @dataclass
@@ -181,6 +209,14 @@ class CustomScriptArguments(ScriptArguments):
             "private meaning guidance while preferring faithful, concise, natural summaries."
         },
     )
+    teacher_reference_noise: bool = field(
+        default=False,
+        metadata={"help": "Add Gaussian noise only to the teacher's reference-answer token embeddings."},
+    )
+    teacher_reference_noise_std: float = field(
+        default=0.1,
+        metadata={"help": "Gaussian noise standard deviation per embedding component (0 disables noise)."},
+    )
     opsd_loss_weight: float = field(
         default=1.0,
         metadata={"help": "Weight for the on-policy OPSD distillation loss."},
@@ -286,7 +322,7 @@ def load_opsd_dataset(script_args):
 
 
 if __name__ == "__main__":
-    parser = TrlParser((CustomScriptArguments, GOLDConfig, ModelConfig))
+    parser = OPSDArgumentParser((CustomScriptArguments, GOLDConfig, ModelConfig))
     script_args, training_args, model_args = parser.parse_args_and_config()
 
     ################
@@ -375,6 +411,8 @@ if __name__ == "__main__":
                 "opsd_loss_weight": script_args.opsd_loss_weight,
                 "sft_loss_weight": script_args.sft_loss_weight,
                 "teacher_guidance_mode": script_args.teacher_guidance_mode,
+                "teacher_reference_noise": script_args.teacher_reference_noise,
+                "teacher_reference_noise_std": script_args.teacher_reference_noise_std,
                 "corrector_mode": script_args.corrector_mode,
                 "draft_field": script_args.draft_field if script_args.corrector_mode else None,
                 "teacher_draft_field": script_args.teacher_draft_field or None,
@@ -483,6 +521,8 @@ if __name__ == "__main__":
         opsd_loss_weight=script_args.opsd_loss_weight,
         sft_loss_weight=script_args.sft_loss_weight,
         teacher_guidance_mode=script_args.teacher_guidance_mode,
+        teacher_reference_noise=script_args.teacher_reference_noise,
+        teacher_reference_noise_std=script_args.teacher_reference_noise_std,
     )
 
     if training_args.eval_strategy != "no":

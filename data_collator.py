@@ -37,9 +37,13 @@ class SelfDistillationDataCollator:
         corrector_mode=False,
         teacher_draft_field="",
         teacher_guidance_mode="exact",
+        mask_teacher_reference=False,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.mask_teacher_reference = mask_teacher_reference
+        if mask_teacher_reference and not tokenizer.is_fast:
+            raise ValueError("Teacher reference noise requires a fast tokenizer for offset mappings.")
         self.reason_first = reason_first
         self.student_thinking = student_thinking
         self.teacher_thinking = teacher_thinking
@@ -219,10 +223,11 @@ class SelfDistillationDataCollator:
             f"{self.teacher_draft_guidance_text}\n"
         )
 
-    def _build_prompts(self, feature):
+    def _build_prompts(self, feature, reference_marker=None):
         if self.problem_field in feature and self.solution_field in feature:
             problem = feature[self.problem_field]
             solution = feature[self.solution_field]
+            teacher_reference = solution if reference_marker is None else reference_marker
 
             student_user_message = (
                 f"Problem: {problem}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}."
@@ -239,14 +244,14 @@ class SelfDistillationDataCollator:
                 f"Problem: {problem}\n\n"
                 f"Here is a correct reasoning to this problem:"
                 f"=== Reference Reasoning Start ===\n"
-                f"{solution}\n"
+                f"{teacher_reference}\n"
                 f"=== Reference Reasoning End ===\n\n"
                 f"{self.math_reason_first_prompt}"
             )
             teacher_user_message = (
                 f"Problem: {problem}\n\n"
                 f"Here is a reference solution to this problem:\n"
-                f"=== Reference Solution Begin ===\n{solution}\n=== Reference Solution End ===\n"
+                f"=== Reference Solution Begin ===\n{teacher_reference}\n=== Reference Solution End ===\n"
                 f"{self.math_transition_prompt}\n"
                 f"Please reason step by step, and put your final answer within \\boxed{{}}."
             )
@@ -259,6 +264,7 @@ class SelfDistillationDataCollator:
         if self.input_field in feature and self.output_field in feature:
             source_prompt = str(feature[self.input_field])
             reference_response = str(feature[self.output_field])
+            teacher_reference = reference_response if reference_marker is None else reference_marker
 
             # Re-apply the current model's chat template by default. Older SFT data may already
             # contain a ChatML assistant prefix, but not the Qwen3/Qwen3.5 thinking markers.
@@ -286,7 +292,7 @@ class SelfDistillationDataCollator:
                     reasoning_user_message = (
                         f"{corrector_user_message}\n\n"
                         f"Private reference answer (use to decide whether the SFT draft needs correction):\n"
-                        f"{reference_response}\n"
+                        f"{teacher_reference}\n"
                         f"{self.generic_corrector_quality_transition_prompt}"
                     )
                     teacher_user_message = reasoning_user_message
@@ -295,13 +301,13 @@ class SelfDistillationDataCollator:
                     reasoning_user_message = (
                         f"{corrector_user_message}\n\n"
                         f"Exact target answer (the corrected response ends immediately after this text):\n"
-                        f"{reference_response}\n"
+                        f"{teacher_reference}\n"
                         f"{self.generic_reason_first_prompt}"
                     )
                     teacher_user_message = (
                         f"{corrector_user_message}\n\n"
                         f"Exact target answer (the corrected response ends immediately after this text):\n"
-                        f"{reference_response}\n"
+                        f"{teacher_reference}\n"
                         f"{self.generic_exact_transition_prompt}"
                     )
                     transition_text = f"\n{self.generic_exact_transition_prompt}"
@@ -322,14 +328,14 @@ class SelfDistillationDataCollator:
                     f"{original_prompt}\n\n"
                     f"{teacher_draft_context}"
                     f"Private reference answer (use for meaning and coverage, not exact wording):\n"
-                    f"{reference_response}\n"
+                    f"{teacher_reference}\n"
                     f"{self.generic_quality_transition_prompt}"
                 )
                 teacher_user_message = (
                     f"{original_prompt}\n\n"
                     f"{teacher_draft_context}"
                     f"Private reference answer (use for meaning and coverage, not exact wording):\n"
-                    f"{reference_response}\n"
+                    f"{teacher_reference}\n"
                     f"{self.generic_quality_transition_prompt}"
                 )
                 transition_text = f"\n{self.generic_quality_transition_prompt}"
@@ -338,14 +344,14 @@ class SelfDistillationDataCollator:
                     f"{original_prompt}\n\n"
                     f"{teacher_draft_context}"
                     f"Exact target answer (the response ends immediately after this text):\n"
-                    f"{reference_response}\n"
+                    f"{teacher_reference}\n"
                     f"{self.generic_reason_first_prompt}"
                 )
                 teacher_user_message = (
                     f"{original_prompt}\n\n"
                     f"{teacher_draft_context}"
                     f"Exact target answer (the response ends immediately after this text):\n"
-                    f"{reference_response}\n"
+                    f"{teacher_reference}\n"
                     f"{self.generic_exact_transition_prompt}"
                 )
                 transition_text = f"\n{self.generic_exact_transition_prompt}"
@@ -425,6 +431,8 @@ class SelfDistillationDataCollator:
         teacher_reasoning_prompts = []  # NEW: for reason_first mode
         teacher_transition_texts = []
         reference_responses = []
+        reference_spans = []
+        reference_marker = "[OPSD_TEACHER_REFERENCE_SPAN]" if self.mask_teacher_reference else None
 
         for feature in features:
             (
@@ -433,7 +441,7 @@ class SelfDistillationDataCollator:
                 teacher_user_message,
                 transition_text,
                 reference_response,
-            ) = self._build_prompts(feature)
+            ) = self._build_prompts(feature, reference_marker)
             student_prompts.append(student_prompt)
             teacher_transition_texts.append(transition_text)
             reference_responses.append(reference_response)
@@ -444,7 +452,8 @@ class SelfDistillationDataCollator:
                 reasoning_prompt = self.tokenizer.apply_chat_template(
                     reasoning_messages, tokenize=False, add_generation_prompt=True
                 )
-                teacher_reasoning_prompts.append(reasoning_prompt)
+                active_teacher_prompts = teacher_reasoning_prompts
+                active_teacher_prompt = reasoning_prompt
 
                 # Teacher prompt will be constructed during training after reasoning
                 # For now, create placeholder (will be replaced in training_step)
@@ -458,7 +467,17 @@ class SelfDistillationDataCollator:
                     teacher_messages, tokenize=False, add_generation_prompt=True, enable_thinking=self.teacher_thinking
                 )
                 teacher_prompt = self._maybe_close_teacher_thinking(teacher_prompt)
-                teacher_prompts.append(teacher_prompt)
+                active_teacher_prompts = teacher_prompts
+                active_teacher_prompt = teacher_prompt
+
+            if reference_marker is not None:
+                if active_teacher_prompt.count(reference_marker) != 1:
+                    raise ValueError("Expected exactly one teacher reference span in the rendered prompt.")
+                prefix, _, suffix = active_teacher_prompt.partition(reference_marker)
+                reference_text = str(reference_response)
+                reference_spans.append((len(prefix), len(prefix) + len(reference_text)))
+                active_teacher_prompt = prefix + reference_text + suffix
+            active_teacher_prompts.append(active_teacher_prompt)
 
         # Tokenize WITHOUT padding first to get true lengths
         student_encoded_no_pad = self.tokenizer(
@@ -506,6 +525,7 @@ class SelfDistillationDataCollator:
                 padding="max_length",
                 truncation=True,
                 max_length=max_reasoning_prompt_len,
+                return_offsets_mapping=self.mask_teacher_reference,
                 return_tensors="pt",
             )
 
@@ -542,6 +562,7 @@ class SelfDistillationDataCollator:
                 padding="max_length",
                 truncation=True,
                 max_length=max_teacher_prompt_len,
+                return_offsets_mapping=self.mask_teacher_reference,
                 return_tensors="pt",
             )
 
@@ -552,6 +573,18 @@ class SelfDistillationDataCollator:
                     "teacher_prompt_length": max_teacher_prompt_len,
                     "teacher_prompt_lengths_per_example": torch.tensor(teacher_prompt_lengths),
                 }
+            )
+
+        if self.mask_teacher_reference:
+            encoded = reasoning_encoded if self.reason_first else teacher_encoded
+            token_starts, token_ends = encoded["offset_mapping"].unbind(dim=-1)
+            reference_starts, reference_ends = torch.tensor(reference_spans).unsqueeze(1).unbind(dim=-1)
+            result["teacher_reference_mask"] = (
+                (reference_starts < reference_ends)
+                & (token_starts < reference_ends)
+                & (token_ends > reference_starts)
+                & (token_starts < token_ends)
+                & encoded["attention_mask"].bool()
             )
 
         return result

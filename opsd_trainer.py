@@ -19,6 +19,7 @@ import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from math import isfinite
 from typing import Any, Optional
 
 import torch
@@ -156,7 +157,14 @@ class OPSDTrainer(SFTTrainer):
         opsd_loss_weight: float = 1.0,
         sft_loss_weight: float = 0.0,
         teacher_guidance_mode: str = "exact",
+        teacher_reference_noise: bool = False,
+        teacher_reference_noise_std: float = 0.1,
     ):
+        if not isfinite(teacher_reference_noise_std) or teacher_reference_noise_std < 0:
+            raise ValueError("teacher_reference_noise_std must be finite and non-negative.")
+        self.teacher_reference_noise_std = teacher_reference_noise_std if teacher_reference_noise else 0.0
+        if self.teacher_reference_noise_std and reason_first and getattr(args, "use_vllm", False):
+            raise ValueError("Teacher reference noise with reason_first requires Transformers, not vLLM.")
         self.model_name_or_path = (
             model
             if isinstance(model, str)
@@ -201,6 +209,7 @@ class OPSDTrainer(SFTTrainer):
                 corrector_mode=corrector_mode,
                 teacher_draft_field=teacher_draft_field,
                 teacher_guidance_mode=teacher_guidance_mode,
+                mask_teacher_reference=self.teacher_reference_noise_std > 0,
             )
 
         super().__init__(
@@ -741,7 +750,9 @@ class OPSDTrainer(SFTTrainer):
         else:
             adapter_context = nullcontext()
 
-        with torch.no_grad(), adapter_context:
+        with torch.no_grad(), adapter_context, self._noisy_teacher_reference(
+            model, inputs.get("teacher_reference_mask")
+        ):
             outputs_teacher = model(
                 input_ids=inputs["teacher_input_ids"],
                 attention_mask=inputs["teacher_attention_mask"],
@@ -848,8 +859,42 @@ class OPSDTrainer(SFTTrainer):
         else:
             return loss
 
+    @contextmanager
+    def _noisy_teacher_reference(self, model, reference_mask):
+        if not self.teacher_reference_noise_std:
+            yield
+            return
+        if reference_mask is None:
+            raise ValueError("Teacher reference noise requires a teacher_reference_mask from the collator.")
+
+        embeddings = self.accelerator.unwrap_model(model).get_input_embeddings()
+        applied = False
+
+        def add_reference_noise(module, args, output):
+            nonlocal applied
+            if applied:
+                return output
+            if output.shape[0] != reference_mask.shape[0] or output.shape[1] < reference_mask.shape[1]:
+                raise ValueError("Teacher reference mask does not match the embedding input.")
+            applied = True
+            output = output.clone()
+            prompt_embeddings = output[:, : reference_mask.shape[1]]
+            mask = reference_mask.to(device=output.device)
+            reference_embeddings = prompt_embeddings[mask]
+            noise = torch.randn_like(reference_embeddings, dtype=torch.float32) * self.teacher_reference_noise_std
+            prompt_embeddings[mask] = (reference_embeddings + noise).to(output.dtype)
+            return output
+
+        handle = embeddings.register_forward_hook(add_reference_noise)
+        try:
+            yield
+            if not applied:
+                raise RuntimeError("The teacher forward did not call the input embedding layer.")
+        finally:
+            handle.remove()
+
     def generate_teacher_reasoning(
-        self, model, teacher_reasoning_prompts, teacher_reasoning_attention_mask=None
+        self, model, teacher_reasoning_prompts, teacher_reasoning_attention_mask=None, teacher_reference_mask=None
     ):
         """Generate teacher's reasoning about the solution."""
         if self.use_vllm:
@@ -873,7 +918,7 @@ class OPSDTrainer(SFTTrainer):
                 )
 
                 try:
-                    with adapter_context:
+                    with adapter_context, self._noisy_teacher_reference(model, teacher_reference_mask):
                         reasoning_outputs = model.generate(
                             input_ids=teacher_reasoning_prompts,
                             attention_mask=teacher_reasoning_attention_mask,
@@ -1412,6 +1457,7 @@ class OPSDTrainer(SFTTrainer):
                     unwrapped_model,
                     inputs["teacher_reasoning_prompts"],
                     inputs.get("teacher_reasoning_attention_mask"),
+                    inputs.get("teacher_reference_mask"),
                 )
 
                 # Decode reasoning

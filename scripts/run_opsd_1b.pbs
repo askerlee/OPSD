@@ -14,6 +14,20 @@ exec > "pbs-${PBS_JOBID}.out" 2> "pbs-${PBS_JOBID}.err"
 source "$HOME/miniconda3/etc/profile.d/conda.sh" || exit 1
 conda activate opsd || exit 1
 
+if [[ -n "${OPSD_CUDA_MODULE:-}" ]]; then
+	if ! type module >/dev/null 2>&1; then
+		for module_init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/Modules/init/bash; do
+			[[ -r "$module_init" ]] || continue
+			source "$module_init"
+			type module >/dev/null 2>&1 && break
+		done
+	fi
+	if ! type module >/dev/null 2>&1 || ! module load "$OPSD_CUDA_MODULE"; then
+		printf 'Could not load CUDA module %s. Check module avail cuda on the cluster login node.\n' "$OPSD_CUDA_MODULE" >&2
+		exit 1
+	fi
+fi
+
 if [[ -z "${CUDA_HOME:-}" ]]; then
 	if nvcc_path=$(type -P nvcc); then
 		nvcc_path=$(readlink -f -- "$nvcc_path") || exit 1
@@ -24,7 +38,7 @@ if [[ -z "${CUDA_HOME:-}" ]]; then
 fi
 
 if [[ -z "${CUDA_HOME:-}" || ! -x "$CUDA_HOME/bin/nvcc" ]]; then
-	printf 'CUDA toolkit not found (CUDA_HOME=%s). Load a CUDA module that provides nvcc in the PBS job, or submit with qsub -v CUDA_HOME=/path/to/cuda scripts/run_opsd_1b.pbs.\n' "${CUDA_HOME:-unset}" >&2
+	printf 'CUDA toolkit not found (CUDA_HOME=%s). Set OPSD_CUDA_MODULE to a module from module avail cuda, or pass CUDA_HOME pointing to a toolkit with bin/nvcc.\n' "${CUDA_HOME:-unset}" >&2
 	exit 1
 fi
 export CUDA_HOME

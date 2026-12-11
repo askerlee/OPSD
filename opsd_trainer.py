@@ -159,10 +159,16 @@ class OPSDTrainer(SFTTrainer):
         teacher_guidance_mode: str = "exact",
         teacher_reference_noise: bool = False,
         teacher_reference_noise_std: float = 0.1,
+        reference_noise_on_prob: float = 0.5,
     ):
         if not isfinite(teacher_reference_noise_std) or teacher_reference_noise_std < 0:
             raise ValueError("teacher_reference_noise_std must be finite and non-negative.")
-        self.teacher_reference_noise_std = teacher_reference_noise_std if teacher_reference_noise else 0.0
+        if not 0.0 <= reference_noise_on_prob <= 1.0:
+            raise ValueError("reference_noise_on_prob must be between 0 and 1 inclusive.")
+        self.reference_noise_on_prob = reference_noise_on_prob
+        self.teacher_reference_noise_std = (
+            teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
+        )
         if self.teacher_reference_noise_std and reason_first and getattr(args, "use_vllm", False):
             raise ValueError("Teacher reference noise with reason_first requires Transformers, not vLLM.")
         self.model_name_or_path = (
@@ -788,7 +794,7 @@ class OPSDTrainer(SFTTrainer):
             adapter_context = nullcontext()
 
         with torch.no_grad(), adapter_context, self._noisy_teacher_reference(
-            model, inputs.get("teacher_reference_mask")
+            model, inputs.get("teacher_reference_mask"), inputs.get("apply_reference_noise", True)
         ):
             outputs_teacher = model(
                 input_ids=inputs["teacher_input_ids"],
@@ -896,9 +902,14 @@ class OPSDTrainer(SFTTrainer):
         else:
             return loss
 
+    def _sample_reference_noise(self):
+        return self.teacher_reference_noise_std > 0 and (
+            self.reference_noise_on_prob == 1.0 or random.random() < self.reference_noise_on_prob
+        )
+
     @contextmanager
-    def _noisy_teacher_reference(self, model, reference_mask):
-        if not self.teacher_reference_noise_std:
+    def _noisy_teacher_reference(self, model, reference_mask, apply_reference_noise=True):
+        if not self.teacher_reference_noise_std or not apply_reference_noise:
             yield
             return
         if reference_mask is None:
@@ -931,7 +942,12 @@ class OPSDTrainer(SFTTrainer):
             handle.remove()
 
     def generate_teacher_reasoning(
-        self, model, teacher_reasoning_prompts, teacher_reasoning_attention_mask=None, teacher_reference_mask=None
+        self,
+        model,
+        teacher_reasoning_prompts,
+        teacher_reasoning_attention_mask=None,
+        teacher_reference_mask=None,
+        apply_reference_noise=True,
     ):
         """Generate teacher's reasoning about the solution."""
         if self.use_vllm:
@@ -955,7 +971,9 @@ class OPSDTrainer(SFTTrainer):
                 )
 
                 try:
-                    with adapter_context, self._noisy_teacher_reference(model, teacher_reference_mask):
+                    with adapter_context, self._noisy_teacher_reference(
+                        model, teacher_reference_mask, apply_reference_noise
+                    ):
                         reasoning_outputs = model.generate(
                             input_ids=teacher_reasoning_prompts,
                             attention_mask=teacher_reasoning_attention_mask,
@@ -1481,6 +1499,7 @@ class OPSDTrainer(SFTTrainer):
         3. Compute JSD loss on the generation tokens
         """
         on_policy = True
+        inputs["apply_reference_noise"] = self._sample_reference_noise()
 
         # === REASONING PHASE (if enabled) ===
         if self.reason_first:
@@ -1495,6 +1514,7 @@ class OPSDTrainer(SFTTrainer):
                     inputs["teacher_reasoning_prompts"],
                     inputs.get("teacher_reasoning_attention_mask"),
                     inputs.get("teacher_reference_mask"),
+                    inputs["apply_reference_noise"],
                 )
 
                 # Decode reasoning

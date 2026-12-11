@@ -99,6 +99,7 @@ If a run stays offline because `WANDB_MODE=offline` was exported earlier, run `u
 | `TEACHER_DRAFT_FIELD` | Unset | Optional draft field visible only to the teacher. Set to `sft_draft` to give the teacher a baseline for style, format, and common errors. |
 | `TEACHER_REFERENCE_NOISE` | `False` | Adds zero-mean Gaussian noise only to the teacher's reference-answer token embeddings: `output` for summaries or `solution` for math. Student inputs and draft embeddings are unchanged. Requires a fast tokenizer. With `REASON_FIRST=True`, use Transformers rather than vLLM. |
 | `TEACHER_REFERENCE_NOISE_STD` | `0.1` | Noise standard deviation per embedding component when noise is enabled. `0` disables noise. |
+| `REFERENCE_NOISE_ON_PROB` | `1.0` | Probability per training microbatch of applying reference noise when `TEACHER_REFERENCE_NOISE=True`. Accepts `0` (never) through `1` (always). CLI: `--reference-noise-on-prob`. |
 | `CORRECTOR_MODE` | `False` | Trains the student to revise `input + sft_draft` into `output`. |
 | `DRAFT_FIELD` | `sft_draft` | Dataset column containing the draft in corrector mode. |
 | `TOP_K_LOSS` | `256` | Limits distillation loss to the teacher's top-k tokens to reduce compute and memory use. |

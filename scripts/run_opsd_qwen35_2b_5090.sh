@@ -33,6 +33,7 @@ REAPPLY_CHAT_TEMPLATE_TO_INPUT="${REAPPLY_CHAT_TEMPLATE_TO_INPUT:-True}"
 TEACHER_GUIDANCE_MODE="${TEACHER_GUIDANCE_MODE:-quality}"
 TEACHER_REFERENCE_NOISE="${TEACHER_REFERENCE_NOISE:-False}"
 TEACHER_REFERENCE_NOISE_STD="${TEACHER_REFERENCE_NOISE_STD:-0.1}"
+REFERENCE_NOISE_ON_PROB="${REFERENCE_NOISE_ON_PROB:-0.5}"
 CORRECTOR_MODE="${CORRECTOR_MODE:-False}"
 DRAFT_FIELD="${DRAFT_FIELD:-sft_draft}"
 TEACHER_DRAFT_FIELD="${TEACHER_DRAFT_FIELD:-}"
@@ -148,6 +149,7 @@ accelerate launch \
     --teacher_guidance_mode "$TEACHER_GUIDANCE_MODE" \
     --teacher_reference_noise "$TEACHER_REFERENCE_NOISE" \
     --teacher_reference_noise_std "$TEACHER_REFERENCE_NOISE_STD" \
+    --reference-noise-on-prob "$REFERENCE_NOISE_ON_PROB" \
     --top_k_loss "${TOP_K_LOSS:-256}" \
     --jsd_token_clip "${JSD_TOKEN_CLIP:-1e-6}" \
     --wandb_project "$WANDB_PROJECT" \

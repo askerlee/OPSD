@@ -217,6 +217,10 @@ class CustomScriptArguments(ScriptArguments):
         default=0.1,
         metadata={"help": "Gaussian noise standard deviation per embedding component (0 disables noise)."},
     )
+    reference_noise_on_prob: float = field(
+        default=0.5,
+        metadata={"help": "Probability in [0, 1] of applying enabled teacher reference noise per microbatch."},
+    )
     opsd_loss_weight: float = field(
         default=1.0,
         metadata={"help": "Weight for the on-policy OPSD distillation loss."},
@@ -413,6 +417,7 @@ if __name__ == "__main__":
                 "teacher_guidance_mode": script_args.teacher_guidance_mode,
                 "teacher_reference_noise": script_args.teacher_reference_noise,
                 "teacher_reference_noise_std": script_args.teacher_reference_noise_std,
+                "reference_noise_on_prob": script_args.reference_noise_on_prob,
                 "corrector_mode": script_args.corrector_mode,
                 "draft_field": script_args.draft_field if script_args.corrector_mode else None,
                 "teacher_draft_field": script_args.teacher_draft_field or None,
@@ -523,6 +528,7 @@ if __name__ == "__main__":
         teacher_guidance_mode=script_args.teacher_guidance_mode,
         teacher_reference_noise=script_args.teacher_reference_noise,
         teacher_reference_noise_std=script_args.teacher_reference_noise_std,
+        reference_noise_on_prob=script_args.reference_noise_on_prob,
     )
 
     if training_args.eval_strategy != "no":

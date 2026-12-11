@@ -10,7 +10,7 @@ accelerate launch \
     --per_device_train_batch_size 4 \
     --gradient_checkpointing \
     --gradient_accumulation_steps 2 \
-    --output_dir "${OPSD_OUTPUT_DIR:-/data/shaohua/opsd/}" \
+    --output_dir "${OPSD_OUTPUT_DIR:-output/}" \
     --run_config qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005 \
     --max_steps "${OPSD_MAX_STEPS:-150}" \
     --max_completion_length 1024 \
@@ -22,7 +22,7 @@ accelerate launch \
     --beta 0 \
     --use_vllm \
     --vllm_mode colocate \
-    --vllm_gpu_memory_utilization 0.6 \
+    --vllm_gpu_memory_utilization "${OPSD_VLLM_GPU_MEMORY_UTILIZATION:-0.35}" \
     --vllm_tensor_parallel_size 1 \
     --use_peft \
     --lora_r 64 \

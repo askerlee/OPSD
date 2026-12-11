@@ -24,7 +24,9 @@ if (( $# == 0 )); then
     set -- 25 50 75 100
 fi
 
-evaluate
+if [[ "${SKIP_BASELINE:-0}" != "1" ]]; then
+    evaluate
+fi
 for step in "$@"; do
     checkpoint="$EXP_DIR/checkpoint-$step"
     if [[ ! -f "$checkpoint/adapter_config.json" ]] ||

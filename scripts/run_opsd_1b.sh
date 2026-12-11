@@ -14,7 +14,6 @@ accelerate launch \
     --run_config qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005 \
     --max_steps "${OPSD_MAX_STEPS:-150}" \
     --max_completion_length 1024 \
-    --student_thinking true \
     --save_steps 25 \
     --logging_steps 2 \
     --attn_implementation flash_attention_2 \

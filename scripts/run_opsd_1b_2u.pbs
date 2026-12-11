@@ -48,4 +48,14 @@ export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$HOME/.triton/autotune}"
 mkdir -p -- "$TRITON_CACHE_DIR" || exit 1
 
 set -x
-exec bash scripts/run_opsd_1b_2u.sh
+exec python -c '
+import os
+import shlex
+
+try:
+	extra_args = shlex.split(os.environ.get("OPSD_EXTRA_ARGS", ""))
+except ValueError as error:
+	raise SystemExit(f"Invalid OPSD_EXTRA_ARGS: {error}") from None
+
+os.execvp("bash", ["bash", "scripts/run_opsd_1b_2u.sh", *extra_args])
+'

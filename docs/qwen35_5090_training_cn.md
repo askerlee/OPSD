@@ -137,7 +137,7 @@ unset WANDB_MODE
 | `TEACHER_DRAFT_FIELD` | 空 | 可选的 teacher-only SFT 初稿字段。设置为 `sft_draft` 后，student 仍然只看到 `input`，teacher 私有看到 `sft_draft + output`，用于把 SFT 初稿作为风格/格式/常见错误的比较基线。 |
 | `TEACHER_REFERENCE_NOISE` | `False` | 开启后，仅对 teacher 的 `output`（数学数据为 `solution`）token embedding 添加零均值高斯噪声，不影响 SFT 初稿或 student 输入。需要 fast tokenizer；`REASON_FIRST=True` 时不能使用 vLLM。 |
 | `TEACHER_REFERENCE_NOISE_STD` | `0.1` | 每个 embedding 分量的噪声标准差。仅在开启噪声时生效；`0` 等同于关闭。 |
-| `REFERENCE_NOISE_ON_PROB` | `1.0` | `TEACHER_REFERENCE_NOISE=True` 时，每个训练 microbatch 启用参考答案噪声的概率。取值为 `0`（从不）到 `1`（总是）。CLI 参数：`--reference-noise-on-prob`。 |
+| `REFERENCE_NOISE_ON_PROB` | `0.5` | `TEACHER_REFERENCE_NOISE=True` 时，每个训练 microbatch 启用参考答案噪声的概率。取值为 `0`（从不）到 `1`（总是）。CLI 参数：`--reference-noise-on-prob`。 |
 | `CORRECTOR_MODE` | `False` | 是否启用 SFT 初稿纠错模式。开启后 student 看到 `input + sft_draft`，目标仍是 `output`，用于把 OPSD 训练成 SFT 摘要的轻修正器。 |
 | `DRAFT_FIELD` | `sft_draft` | corrector 模式下读取 SFT 初稿的字段名。 |
 | `TOP_K_LOSS` | `256` | 蒸馏损失只在 teacher top-k token 上计算，降低显存和计算压力。 |

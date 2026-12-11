@@ -14,5 +14,24 @@ exec > "pbs-${PBS_JOBID}.out" 2> "pbs-${PBS_JOBID}.err"
 source "$HOME/miniconda3/etc/profile.d/conda.sh" || exit 1
 conda activate opsd || exit 1
 
+if [[ -z "${CUDA_HOME:-}" ]]; then
+	if nvcc_path=$(type -P nvcc); then
+		nvcc_path=$(readlink -f -- "$nvcc_path") || exit 1
+		CUDA_HOME=${nvcc_path%/bin/nvcc}
+	elif [[ -x /usr/local/cuda/bin/nvcc ]]; then
+		CUDA_HOME=/usr/local/cuda
+	fi
+fi
+
+if [[ -z "${CUDA_HOME:-}" || ! -x "$CUDA_HOME/bin/nvcc" ]]; then
+	printf 'CUDA toolkit not found (CUDA_HOME=%s). Load a CUDA module that provides nvcc in the PBS job, or submit with qsub -v CUDA_HOME=/path/to/cuda scripts/run_opsd_1b_2u.pbs.\n' "${CUDA_HOME:-unset}" >&2
+	exit 1
+fi
+export CUDA_HOME
+export PATH="$CUDA_HOME/bin:$PATH"
+
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$HOME/.triton/autotune}"
+mkdir -p -- "$TRITON_CACHE_DIR" || exit 1
+
 set -x
 exec bash scripts/run_opsd_1b_2u.sh

@@ -6,3 +6,4 @@ tmp/
 outputs/
 eval_results/
 wandb/
+/output

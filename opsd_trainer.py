@@ -403,6 +403,7 @@ class OPSDTrainer(SFTTrainer):
                 os.environ["LOCAL_RANK"] = str(self.accelerator.local_process_index)
                 os.environ["WORLD_SIZE"] = str(self.accelerator.num_processes)
                 ensure_master_addr_port()
+                self._enable_vllm_gpu_uuid_support()
 
                 self.vllm_engine = LLM(
                     model=student_model_name_or_path,
@@ -432,6 +433,42 @@ class OPSDTrainer(SFTTrainer):
             self._last_vllm_sync_step = -1
 
             self.add_callback(GOLDVLLMSyncCallback(self))
+
+    @staticmethod
+    def _enable_vllm_gpu_uuid_support():
+        """Resolve PBS GPU UUIDs for vLLM's NVML backend without changing CUDA visibility."""
+        visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        first_uuid_index = next(
+            (index for index, device in enumerate(visible_devices) if device.startswith("GPU-")), None
+        )
+        if first_uuid_index is None:
+            return
+
+        from vllm.platforms.cuda import NvmlCudaPlatform, pynvml
+
+        original_lookup = NvmlCudaPlatform.device_id_to_physical_device_id
+        try:
+            original_lookup(first_uuid_index)
+        except ValueError:
+            pass
+        else:
+            return
+
+        @classmethod
+        def lookup_physical_device(platform_class, device_id):
+            visible_devices = os.environ.get(platform_class.device_control_env_var, "")
+            if visible_devices:
+                device = visible_devices.split(",")[device_id]
+                if device.startswith("GPU-"):
+                    pynvml.nvmlInit()
+                    try:
+                        handle = pynvml.nvmlDeviceGetHandleByUUID(device)
+                        return pynvml.nvmlDeviceGetIndex(handle)
+                    finally:
+                        pynvml.nvmlShutdown()
+            return original_lookup(device_id)
+
+        NvmlCudaPlatform.device_id_to_physical_device_id = lookup_physical_device
 
     def _set_signature_columns_if_needed(self):
         super()._set_signature_columns_if_needed()

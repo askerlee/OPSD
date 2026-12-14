@@ -1,4 +1,13 @@
-accelerate launch \
+#!/bin/bash
+set -e
+
+eval_handoff=
+if [[ "${OPSD_AUTO_EVAL:-1}" == "1" ]]; then
+    eval_handoff=$(mktemp)
+    trap 'rm -f -- "$eval_handoff"' EXIT
+fi
+
+OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --config_file accelerate.yaml \
     --num_processes 2 \
     --gradient_accumulation_steps 4 \
@@ -36,3 +45,16 @@ accelerate launch \
     --jsd_token_clip 0.05 \
     --wandb_project OPSD \
     "$@"
+
+if [[ -n "$eval_handoff" ]]; then
+    mapfile -t eval_info < "$eval_handoff"
+    if (( ${#eval_info[@]} != 6 )); then
+        printf 'Training did not report a final checkpoint for evaluation.\n' >&2
+        exit 1
+    fi
+
+    SKIP_BASELINE=1 EXP_DIR="${eval_info[0]}" BASE_MODEL="${BASE_MODEL:-${eval_info[2]}}" \
+        OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
+        OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
+        bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" "${eval_info[1]}"
+fi

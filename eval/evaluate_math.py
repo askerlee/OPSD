@@ -1,7 +1,9 @@
 import argparse
 import json
+import os
 import re
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 if not __package__:
@@ -100,7 +102,7 @@ def grade_answer(predicted: str, ground_truth: str) -> bool:
         return pred_norm == gt_norm
 
 
-def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_request):
+def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_request, wandb_run=None):
     engine = llm.llm_engine
     val_n = sampling_params.n
     accuracy_label = "Accuracy" if val_n == 1 else f"Avg@{val_n}"
@@ -135,13 +137,16 @@ def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_r
                 num_completed += len(generations)
                 input_tokens += len(output.prompt_token_ids) * len(generations)
                 elapsed = max(progress.format_dict["elapsed"], 1e-9)
+                accuracy = num_correct / num_completed
                 progress.set_postfix_str(
-                    f"{accuracy_label}: {num_correct / num_completed:.1%}, "
+                    f"{accuracy_label}: {accuracy:.1%}, "
                     f"est. speed input: {input_tokens / elapsed:.2f} toks/s, "
                     f"output: {output_tokens / elapsed:.2f} toks/s",
                     refresh=False,
                 )
                 progress.update(len(generations))
+                if wandb_run is not None:
+                    wandb_run.log({"eval/completed_generations": num_completed, "eval/accuracy": 100 * accuracy})
 
     return [graded_answers[idx] for idx in range(len(prompts))]
 
@@ -247,6 +252,7 @@ def evaluate_math500(
     base_model_name: str = None,
     enable_thinking: bool = True,
     val_n: int = 1,
+    wandb_run=None,
 ):
     """
     Evaluate model on MATH500 or other datasets using Qwen3 thinking mode with best practices.
@@ -441,7 +447,9 @@ def evaluate_math500(
         print(f"LoRA path: {lora_request.lora_path}")
     print("=" * 70 + "\n")
 
-    graded_answers = generate_graded_answers(llm, all_prompts, sampling_params, all_gt_answers, lora_request)
+    graded_answers = generate_graded_answers(
+        llm, all_prompts, sampling_params, all_gt_answers, lora_request, wandb_run=wandb_run
+    )
 
     # Process results
     print("\nProcessing results...")
@@ -575,6 +583,35 @@ def evaluate_math500(
         print(f"\nDetailed results saved to: {output_file}")
 
     return average_at_n_pct, results
+
+
+def evaluation_tracking(args):
+    project = os.environ.get("OPSD_EVAL_WANDB_PROJECT")
+    run_id = os.environ.get("OPSD_EVAL_WANDB_TRAIN_RUN_ID")
+    if not project or not run_id:
+        return nullcontext()
+
+    import wandb
+
+    mode = wandb.setup().settings.mode
+    if mode in {"offline", "dryrun", "disabled"}:
+        print(f"W&B is {mode}; evaluation accuracy will not be appended to the training run.", file=sys.stderr)
+        return nullcontext()
+
+    run = wandb.init(
+        id=run_id,
+        project=project,
+        entity=os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None,
+        resume="must",
+    )
+    run.summary.update({
+        "eval/checkpoint": args.checkpoint_dir,
+        "eval/dataset": args.dataset,
+        "eval/val_n": args.val_n,
+    })
+    run.define_metric("eval/completed_generations")
+    run.define_metric("eval/accuracy", step_metric="eval/completed_generations")
+    return run
 
 
 def main():
@@ -744,44 +781,34 @@ def main():
     # Setup LoRA request if checkpoint is provided
     lora_request = None
     if args.checkpoint_dir is not None:
-        try:
-            from vllm.lora.request import LoRARequest
+        from vllm.lora.request import LoRARequest
 
-            # Verify LoRA weights exist
-            adapter_safetensors = Path(args.checkpoint_dir) / "adapter_model.safetensors"
-            adapter_bin = Path(args.checkpoint_dir) / "adapter_model.bin"
-
-            if adapter_safetensors.exists() or adapter_bin.exists():
-                lora_request = LoRARequest("checkpoint_lora", 1, args.checkpoint_dir)
-                print(f"✓ Successfully created LoRA request for: {args.checkpoint_dir}")
-            else:
-                print(f"Warning: No LoRA adapter weights found at {args.checkpoint_dir}")
-                print("Expected 'adapter_model.safetensors' or 'adapter_model.bin'")
-                print("Continuing with base model only...")
-        except ImportError:
-            print("Warning: Could not import LoRARequest. Running without LoRA.")
-        except Exception as e:
-            print(f"Warning: Could not create LoRA request: {e}")
-            print("Continuing without LoRA.")
+        checkpoint_path = Path(args.checkpoint_dir)
+        if not any((checkpoint_path / name).is_file() for name in ("adapter_model.safetensors", "adapter_model.bin")):
+            raise FileNotFoundError(f"No LoRA adapter weights found at {checkpoint_path}")
+        lora_request = LoRARequest("checkpoint_lora", 1, args.checkpoint_dir)
+        print(f"Created LoRA request for: {args.checkpoint_dir}")
 
     # Run evaluation
-    average_at_n_pct, results = evaluate_math500(
-        llm,
-        tokenizer,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_p=args.top_p,
-        top_k=args.top_k,
-        min_p=args.min_p,
-        presence_penalty=args.presence_penalty,
-        num_samples=args.num_samples,
-        output_file=args.output_file,
-        lora_request=lora_request,
-        dataset_name=args.dataset,
-        base_model_name=args.base_model,
-        enable_thinking=args.enable_thinking,
-        val_n=args.val_n,
-    )
+    with evaluation_tracking(args) as wandb_run:
+        average_at_n_pct, results = evaluate_math500(
+            llm,
+            tokenizer,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            min_p=args.min_p,
+            presence_penalty=args.presence_penalty,
+            num_samples=args.num_samples,
+            output_file=args.output_file,
+            lora_request=lora_request,
+            dataset_name=args.dataset,
+            base_model_name=args.base_model,
+            enable_thinking=args.enable_thinking,
+            val_n=args.val_n,
+            wandb_run=wandb_run,
+        )
 
     print("\n" + "=" * 70)
     print("EVALUATION COMPLETE!")

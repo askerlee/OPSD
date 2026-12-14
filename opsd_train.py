@@ -1,6 +1,7 @@
 import argparse
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from vllm_gpu_uuid import enable_vllm_gpu_uuid_support
 
@@ -309,8 +310,6 @@ def load_model_for_training(model_args, model_kwargs, model_loader: str = "auto"
 
 def load_opsd_dataset(script_args):
     """Load the OPSD training dataset from Hugging Face or a local data file."""
-    from pathlib import Path
-
     dataset_ref = script_args.opsd_dataset
     dataset_path = Path(dataset_ref).expanduser()
     split = script_args.opsd_dataset_split
@@ -353,8 +352,6 @@ if __name__ == "__main__":
         full_wandb_run_config = f"{script_args.run_config}_lr{lr_str}_bs{effective_batch_size}"
         # Append run_config to output_dir if it doesn't already end with it
         if not training_args.output_dir.endswith(script_args.run_config):
-            from pathlib import Path
-
             training_args.output_dir = str(Path(training_args.output_dir) / script_args.run_config)
     else:
         # Extract model name from path (e.g., "Qwen3-1.7B" from "/home/siyanzhao/models/Qwen3-1.7B")
@@ -550,3 +547,24 @@ if __name__ == "__main__":
     trainer.train()
 
     trainer.save_model(training_args.output_dir)
+
+    eval_handoff = os.environ.get("OPSD_EVAL_HANDOFF")
+    if eval_handoff and trainer.is_world_process_zero():
+        global_step = trainer.state.global_step
+        output_dir = Path(training_args.output_dir).resolve()
+        checkpoint = output_dir / f"checkpoint-{global_step}"
+        if not (checkpoint / "adapter_config.json").is_file() or not any(
+            (checkpoint / filename).is_file() for filename in ("adapter_model.safetensors", "adapter_model.bin")
+        ):
+            raise RuntimeError(f"Final checkpoint does not contain a complete LoRA adapter: {checkpoint}")
+
+        run = wandb.run
+        eval_info = (
+            str(output_dir),
+            str(global_step),
+            model_args.model_name_or_path,
+            getattr(run, "project", None) or training_args.wandb_project or "",
+            getattr(run, "entity", None) or training_args.wandb_entity or "",
+            getattr(run, "id", None) or "",
+        )
+        Path(eval_handoff).write_text("\n".join(eval_info) + "\n", encoding="utf-8")

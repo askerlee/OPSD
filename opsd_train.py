@@ -1,5 +1,11 @@
 import argparse
 import os
+from dataclasses import dataclass, field
+
+from vllm_gpu_uuid import enable_vllm_gpu_uuid_support
+
+enable_vllm_gpu_uuid_support()
+
 import wandb
 
 from datasets import load_dataset
@@ -15,7 +21,6 @@ from trl import (
 )
 from trl.experimental.gold import GOLDConfig
 from opsd_trainer import OPSDTrainer
-from dataclasses import dataclass, field
 
 # Enable logging in a Hugging Face Space
 os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")

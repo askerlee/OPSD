@@ -159,8 +159,8 @@ class OPSDTrainer(SFTTrainer):
         sft_loss_weight: float = 0.0,
         teacher_guidance_mode: str = "exact",
         teacher_reference_noise: bool = False,
-        teacher_reference_noise_std: float = 0.3,
-        reference_noise_on_prob: float = 0.5,
+        teacher_reference_noise_std: float = 0.1,
+        reference_noise_on_prob: float = 1,
     ):
         if not isfinite(teacher_reference_noise_std) or teacher_reference_noise_std < 0:
             raise ValueError("teacher_reference_noise_std must be finite and non-negative.")

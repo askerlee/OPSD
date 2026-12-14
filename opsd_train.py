@@ -220,11 +220,11 @@ class CustomScriptArguments(ScriptArguments):
         metadata={"help": "Add Gaussian noise only to the teacher's reference-answer token embeddings."},
     )
     teacher_reference_noise_std: float = field(
-        default=0.3,
+        default=0.1,
         metadata={"help": "Gaussian noise std as a fraction of each reference token's embedding RMS (0 disables noise)."},
     )
     reference_noise_on_prob: float = field(
-        default=0.5,
+        default=1,
         metadata={"help": "Probability in [0, 1] of applying enabled teacher reference noise per microbatch."},
     )
     opsd_loss_weight: float = field(

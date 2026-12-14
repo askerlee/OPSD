@@ -18,6 +18,7 @@ enable_vllm_gpu_uuid_support()
 import torch
 from datasets import load_dataset
 from vllm import LLM, SamplingParams
+from vllm.sampling_params import RequestOutputKind
 from transformers import AutoTokenizer
 from tqdm import tqdm
 
@@ -97,6 +98,52 @@ def grade_answer(predicted: str, ground_truth: str) -> bool:
         pred_norm = predicted.replace("$", "").replace(" ", "").lower().strip()
         gt_norm = ground_truth.replace("$", "").replace(" ", "").lower().strip()
         return pred_norm == gt_norm
+
+
+def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_request):
+    engine = llm.llm_engine
+    val_n = sampling_params.n
+    accuracy_label = "Accuracy" if val_n == 1 else f"Avg@{val_n}"
+    for idx, prompt in enumerate(prompts):
+        engine.add_request(str(idx), prompt, sampling_params, lora_request=lora_request)
+
+    graded_answers = {}
+    num_correct = num_completed = input_tokens = output_tokens = 0
+    with tqdm(
+        total=len(prompts) * val_n,
+        desc="Processed prompts",
+        dynamic_ncols=True,
+        postfix=f"{accuracy_label}: n/a",
+    ) as progress:
+        while engine.has_unfinished_requests():
+            for output in engine.step():
+                if not output.finished:
+                    continue
+                idx = int(output.request_id)
+                generations = []
+                for completion in output.outputs:
+                    predicted_answer = extract_boxed_answer(completion.text)
+                    generations.append({
+                        "predicted_answer": predicted_answer or "[No boxed answer found]",
+                        "full_generation": completion.text,
+                        "correct": grade_answer(predicted_answer, ground_truths[idx]),
+                        "formatted": predicted_answer is not None,
+                    })
+                    output_tokens += len(completion.token_ids)
+                graded_answers[idx] = generations
+                num_correct += sum(generation["correct"] for generation in generations)
+                num_completed += len(generations)
+                input_tokens += len(output.prompt_token_ids) * len(generations)
+                elapsed = max(progress.format_dict["elapsed"], 1e-9)
+                progress.set_postfix_str(
+                    f"{accuracy_label}: {num_correct / num_completed:.1%}, "
+                    f"est. speed input: {input_tokens / elapsed:.2f} toks/s, "
+                    f"output: {output_tokens / elapsed:.2f} toks/s",
+                    refresh=False,
+                )
+                progress.update(len(generations))
+
+    return [graded_answers[idx] for idx in range(len(prompts))]
 
 
 def load_vllm_model(
@@ -301,6 +348,7 @@ def evaluate_math500(
         max_tokens=max_new_tokens,
         presence_penalty=presence_penalty,
         n=val_n,  # Generate val_n solutions per prompt
+        output_kind=RequestOutputKind.FINAL_ONLY,
     )
 
     total = 0
@@ -393,51 +441,24 @@ def evaluate_math500(
         print(f"LoRA path: {lora_request.lora_path}")
     print("=" * 70 + "\n")
 
-    # Generate outputs
-    if lora_request is not None:
-        outputs = llm.generate(all_prompts, sampling_params, lora_request=lora_request, use_tqdm=True)
-    else:
-        outputs = llm.generate(all_prompts, sampling_params, use_tqdm=True)
+    graded_answers = generate_graded_answers(llm, all_prompts, sampling_params, all_gt_answers, lora_request)
 
     # Process results
     print("\nProcessing results...")
-    for idx, (output, problem, gt_answer, question_id) in enumerate(
-        zip(outputs, all_problems, all_gt_answers, all_question_ids)
+    for idx, (generations, problem, gt_answer, question_id) in enumerate(
+        zip(graded_answers, all_problems, all_gt_answers, all_question_ids)
     ):
-        # Process all val_n generations for this problem
-        generations = []
-        predicted_answers = []
-        is_correct_list = []
-        is_formatted_list = []
-
-        for i in range(len(output.outputs)):
-            generated_text = output.outputs[i].text
-
-            # Extract answer from generated text
-            predicted_answer = extract_boxed_answer(generated_text)
-
-            # Check if answer was properly formatted
-            is_formatted = predicted_answer is not None
-
-            # Grade the answer
-            is_correct = grade_answer(predicted_answer, gt_answer)
-
-            generations.append(generated_text)
-            predicted_answers.append(predicted_answer if predicted_answer else "[No boxed answer found]")
-            is_correct_list.append(is_correct)
-            is_formatted_list.append(is_formatted)
-
         # Calculate metrics for this problem
-        num_correct = sum(is_correct_list)
-        num_formatted = sum(is_formatted_list)
-        has_correct = any(is_correct_list)
+        num_correct = sum(generation["correct"] for generation in generations)
+        num_formatted = sum(generation["formatted"] for generation in generations)
+        has_correct = num_correct > 0
 
         # Majority vote: find the most common answer among formatted predictions
         majority_vote_correct = False
         if num_formatted > 0:
             from collections import Counter
 
-            formatted_predictions = [pred for pred, fmt in zip(predicted_answers, is_formatted_list) if fmt]
+            formatted_predictions = [generation["predicted_answer"] for generation in generations if generation["formatted"]]
             if formatted_predictions:
                 most_common_answer = Counter(formatted_predictions).most_common(1)[0][0]
                 majority_vote_correct = grade_answer(most_common_answer, gt_answer)
@@ -455,20 +476,12 @@ def evaluate_math500(
             "problem": problem,
             "ground_truth": gt_answer,
             "val_n": val_n,
-            "generations": [
-                {"predicted_answer": pred, "full_generation": gen, "correct": corr, "formatted": fmt}
-                for pred, gen, corr, fmt in zip(
-                    predicted_answers, generations, is_correct_list, is_formatted_list
-                )
-            ],
+            "generations": generations,
             "num_correct": num_correct,
             "pass_at_n": has_correct,
             "majority_vote_correct": majority_vote_correct,
             # For backward compatibility
-            "predicted_answer": predicted_answers[0],
-            "full_generation": generations[0],
-            "correct": is_correct_list[0],
-            "formatted": is_formatted_list[0],
+            **generations[0],
         }
         results.append(result)
 

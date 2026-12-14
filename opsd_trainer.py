@@ -63,7 +63,7 @@ from trl.trainer.utils import (
 )
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
-from vllm_gpu_uuid import enable_vllm_gpu_uuid_support
+from vllm_gpu_uuid import enable_vllm_registry_gpu_uuid_support
 
 
 if is_peft_available():
@@ -410,7 +410,7 @@ class OPSDTrainer(SFTTrainer):
                 os.environ["LOCAL_RANK"] = str(self.accelerator.local_process_index)
                 os.environ["WORLD_SIZE"] = str(self.accelerator.num_processes)
                 ensure_master_addr_port()
-                enable_vllm_gpu_uuid_support()
+                enable_vllm_registry_gpu_uuid_support()
 
                 self.vllm_engine = LLM(
                     model=student_model_name_or_path,

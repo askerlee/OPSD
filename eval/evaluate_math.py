@@ -1,8 +1,17 @@
-import torch
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from vllm_gpu_uuid import enable_vllm_gpu_uuid_support, enable_vllm_registry_gpu_uuid_support
+
+enable_vllm_gpu_uuid_support()
+
+import torch
 from datasets import load_dataset
 from vllm import LLM, SamplingParams
 from transformers import AutoTokenizer
@@ -149,6 +158,7 @@ def load_vllm_model(
             print("Continuing with base model only...")
             lora_adapter_path = None
 
+    enable_vllm_registry_gpu_uuid_support()
     llm = LLM(**llm_config)
 
     # Load tokenizer for chat template

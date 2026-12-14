@@ -4,7 +4,7 @@ import sys
 from importlib.util import find_spec
 
 
-def _visible_devices_include_uuid():
+def visible_devices_include_uuid():
     return any(device.startswith("GPU-") for device in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(","))
 
 
@@ -46,7 +46,7 @@ def enable_vllm_gpu_uuid_support():
 
 def enable_vllm_registry_gpu_uuid_support():
     """Apply the UUID workaround in both the training rank and its vLLM inspector."""
-    if not _visible_devices_include_uuid():
+    if not visible_devices_include_uuid():
         return
 
     enable_vllm_gpu_uuid_support()

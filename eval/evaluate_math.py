@@ -7,7 +7,11 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vllm_gpu_uuid import enable_vllm_gpu_uuid_support, enable_vllm_registry_gpu_uuid_support
+from vllm_gpu_uuid import (
+    enable_vllm_gpu_uuid_support,
+    enable_vllm_registry_gpu_uuid_support,
+    visible_devices_include_uuid,
+)
 
 enable_vllm_gpu_uuid_support()
 
@@ -137,6 +141,9 @@ def load_vllm_model(
         "distributed_executor_backend": "mp",
         "enforce_eager": False,
     }
+
+    if tensor_parallel_size > 1 and visible_devices_include_uuid():
+        llm_config["disable_custom_all_reduce"] = True
 
     if lora_adapter_path is not None:
         print(f"LoRA adapter path provided: {lora_adapter_path}")

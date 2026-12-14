@@ -158,7 +158,7 @@ class OPSDTrainer(SFTTrainer):
         sft_loss_weight: float = 0.0,
         teacher_guidance_mode: str = "exact",
         teacher_reference_noise: bool = False,
-        teacher_reference_noise_std: float = 0.1,
+        teacher_reference_noise_std: float = 0.3,
         reference_noise_on_prob: float = 0.5,
     ):
         if not isfinite(teacher_reference_noise_std) or teacher_reference_noise_std < 0:
@@ -928,8 +928,9 @@ class OPSDTrainer(SFTTrainer):
             output = output.clone()
             prompt_embeddings = output[:, : reference_mask.shape[1]]
             mask = reference_mask.to(device=output.device)
-            reference_embeddings = prompt_embeddings[mask]
-            noise = torch.randn_like(reference_embeddings, dtype=torch.float32) * self.teacher_reference_noise_std
+            reference_embeddings = prompt_embeddings[mask].float()
+            token_rms = reference_embeddings.square().mean(dim=-1, keepdim=True).sqrt()
+            noise = torch.randn_like(reference_embeddings) * (token_rms * self.teacher_reference_noise_std)
             prompt_embeddings[mask] = (reference_embeddings + noise).to(output.dtype)
             return output
 

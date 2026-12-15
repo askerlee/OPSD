@@ -348,11 +348,15 @@ if __name__ == "__main__":
     )
 
     # Use custom run_config if provided, otherwise generate automatic name
+    noise_suffix = f"_noise{script_args.teacher_reference_noise_std}" if script_args.teacher_reference_noise else ""
     if script_args.run_config:
-        full_wandb_run_config = f"{script_args.run_config}_lr{lr_str}_bs{effective_batch_size}"
-        # Append run_config to output_dir if it doesn't already end with it
-        if not training_args.output_dir.endswith(script_args.run_config):
-            training_args.output_dir = str(Path(training_args.output_dir) / script_args.run_config)
+        run_config = f"{script_args.run_config}{noise_suffix}"
+        full_wandb_run_config = f"{run_config}_lr{lr_str}_bs{effective_batch_size}"
+        output_dir = Path(training_args.output_dir)
+        if noise_suffix and output_dir.name == script_args.run_config:
+            training_args.output_dir = str(output_dir.with_name(run_config))
+        elif not training_args.output_dir.rstrip("/").endswith(run_config):
+            training_args.output_dir = str(output_dir / run_config)
     else:
         # Extract model name from path (e.g., "Qwen3-1.7B" from "/home/siyanzhao/models/Qwen3-1.7B")
         model_name = model_args.model_name_or_path.split("/")[-1]
@@ -368,6 +372,12 @@ if __name__ == "__main__":
         # Add fixed_teacher to wandb name if enabled
         if script_args.fixed_teacher:
             full_wandb_run_config += "_fixteach"
+
+        if noise_suffix:
+            full_wandb_run_config += noise_suffix
+            output_dir = Path(training_args.output_dir)
+            if output_dir.name != full_wandb_run_config:
+                training_args.output_dir = str(output_dir / full_wandb_run_config)
 
     # Print configuration info
     print(f"\n{'='*80}")

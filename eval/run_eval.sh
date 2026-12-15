@@ -14,7 +14,7 @@ esac
 EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/${model_tag}_gen1024_fixteacher_temp11_forwardbeta0_clip${clip_suffix}}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 VAL_N="${VAL_N:-12}"
-dataset=aime24
+datasets=()
 steps=()
 
 while (( $# )); do
@@ -24,7 +24,7 @@ while (( $# )); do
                 printf '%s requires a dataset name.\n' "$1" >&2
                 exit 2
             fi
-            dataset="$2"
+            datasets+=("$2")
             shift 2
             ;;
         --dataset=*)
@@ -33,6 +33,7 @@ while (( $# )); do
                 printf '%s requires a dataset name.\n' '--dataset' >&2
                 exit 2
             fi
+            datasets+=("$dataset")
             shift
             ;;
         -*)
@@ -59,24 +60,28 @@ evaluate() {
         "$@"
 }
 
-if [[ "${BASELINE_ONLY:-0}" == "1" ]]; then
-    evaluate
-    exit 0
+if (( ${#datasets[@]} == 0 )); then
+    datasets=(aime24)
 fi
 
 if (( ${#steps[@]} == 0 )); then
     steps=(25 50 75 100)
 fi
 
-if [[ "${SKIP_BASELINE:-0}" != "1" ]]; then
-    evaluate
-fi
-for step in "${steps[@]}"; do
-    checkpoint="$EXP_DIR/checkpoint-$step"
-    if [[ ! -f "$checkpoint/adapter_config.json" ]] ||
-       [[ ! -f "$checkpoint/adapter_model.safetensors" && ! -f "$checkpoint/adapter_model.bin" ]]; then
-        printf 'Skipping checkpoint without a complete LoRA adapter: %s\n' "$checkpoint" >&2
+for dataset in "${datasets[@]}"; do
+    if [[ "${BASELINE_ONLY:-0}" == "1" || "${SKIP_BASELINE:-0}" != "1" ]]; then
+        evaluate
+    fi
+    if [[ "${BASELINE_ONLY:-0}" == "1" ]]; then
         continue
     fi
-    evaluate --checkpoint_dir "$checkpoint"
+    for step in "${steps[@]}"; do
+        checkpoint="$EXP_DIR/checkpoint-$step"
+        if [[ ! -f "$checkpoint/adapter_config.json" ]] ||
+           [[ ! -f "$checkpoint/adapter_model.safetensors" && ! -f "$checkpoint/adapter_model.bin" ]]; then
+            printf 'Skipping checkpoint without a complete LoRA adapter: %s\n' "$checkpoint" >&2
+            continue
+        fi
+        evaluate --checkpoint_dir "$checkpoint"
+    done
 done

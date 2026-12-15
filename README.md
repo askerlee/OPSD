@@ -73,7 +73,7 @@ cd eval
 bash run_eval.sh
 ```
 
-The launcher defaults to `aime24`. To select another dataset and specific checkpoint steps, run `bash run_eval.sh --dataset aime25 25 50`. Set `BASE_MODEL` to select the model or `EXP_DIR` to override the inferred experiment directory.
+The launcher defaults to `aime24`. Repeat `--dataset` to evaluate datasets in order, for example `bash run_eval.sh --dataset aime25 --dataset math500 25 50`. Set `BASE_MODEL` to select the model or `EXP_DIR` to override the inferred experiment directory.
 
 ### Evaluation Results across Tasks on Qwen3-1.7B
 

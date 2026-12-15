@@ -20,6 +20,11 @@ evaluate() {
         "$@"
 }
 
+if [[ "${BASELINE_ONLY:-0}" == "1" ]]; then
+    evaluate
+    exit 0
+fi
+
 if (( $# == 0 )); then
     set -- 25 50 75 100
 fi

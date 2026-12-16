@@ -598,12 +598,17 @@ def evaluation_tracking(args):
         print(f"W&B is {mode}; evaluation accuracy will not be appended to the training run.", file=sys.stderr)
         return nullcontext()
 
-    run = wandb.init(
-        id=run_id,
-        project=project,
-        entity=os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None,
-        resume="must",
-    )
+    entity = os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None
+    try:
+        run = wandb.init(id=run_id, project=project, entity=entity, resume="must")
+    except wandb.errors.UsageError as error:
+        print(
+            f"W&B could not resume training run {run_id!r} in project {project!r}: {error}\n"
+            "Continuing evaluation without W&B tracking. Check OPSD_EVAL_WANDB_TRAIN_RUN_ID, "
+            "OPSD_EVAL_WANDB_PROJECT, and OPSD_EVAL_WANDB_ENTITY to enable tracking.",
+            file=sys.stderr,
+        )
+        return nullcontext()
     run.summary.update({
         "eval/checkpoint": args.checkpoint_dir,
         "eval/dataset": args.dataset,

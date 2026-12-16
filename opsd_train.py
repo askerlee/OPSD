@@ -50,6 +50,16 @@ class OPSDArgumentParser(TrlParser):
                 default=False,
                 help=dataclass_field.metadata["help"],
             )
+        elif dataclass_field.name == "teacher_reference_attn_bias":
+            parser.add_argument(
+                "--teacher_reference_attn_bias",
+                "--teacher-reference-attn-bias",
+                type=str2bool,
+                nargs="?",
+                const=True,
+                default=False,
+                help=dataclass_field.metadata["help"],
+            )
         else:
             TrlParser._parse_dataclass_field(parser, dataclass_field)
 
@@ -227,6 +237,20 @@ class CustomScriptArguments(ScriptArguments):
         default=1,
         metadata={"help": "Probability in [0, 1] of applying enabled teacher reference noise per microbatch."},
     )
+    teacher_reference_attn_bias: bool = field(
+        default=False,
+        metadata={
+            "help": "Apply a uniform additive pre-softmax attention bias from completion queries to the teacher's "
+            "reference-answer tokens across all heads and layers."
+        },
+    )
+    teacher_reference_attn_bias_value: float = field(
+        default=-1.0,
+        metadata={
+            "help": "Additive pre-softmax attention logit bias on completion -> teacher reference attention "
+            "when teacher_reference_attn_bias is enabled (e.g., -1.0)."
+        },
+    )
     opsd_loss_weight: float = field(
         default=1.0,
         metadata={"help": "Weight for the on-policy OPSD distillation loss."},
@@ -349,11 +373,17 @@ if __name__ == "__main__":
 
     # Use custom run_config if provided, otherwise generate automatic name
     noise_suffix = f"_noise{script_args.teacher_reference_noise_std}" if script_args.teacher_reference_noise else ""
+    ref_bias_suffix = (
+        f"_refbias{script_args.teacher_reference_attn_bias_value:g}"
+        if script_args.teacher_reference_attn_bias
+        else ""
+    )
+    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}"
     if script_args.run_config:
-        run_config = f"{script_args.run_config}{noise_suffix}"
+        run_config = f"{script_args.run_config}{teacher_suffix}"
         full_wandb_run_config = f"{run_config}_lr{lr_str}_bs{effective_batch_size}"
         output_dir = Path(training_args.output_dir)
-        if noise_suffix and output_dir.name == script_args.run_config:
+        if teacher_suffix and output_dir.name == script_args.run_config:
             training_args.output_dir = str(output_dir.with_name(run_config))
         elif not training_args.output_dir.rstrip("/").endswith(run_config):
             training_args.output_dir = str(output_dir / run_config)
@@ -373,8 +403,8 @@ if __name__ == "__main__":
         if script_args.fixed_teacher:
             full_wandb_run_config += "_fixteach"
 
-        if noise_suffix:
-            full_wandb_run_config += noise_suffix
+        if teacher_suffix:
+            full_wandb_run_config += teacher_suffix
             output_dir = Path(training_args.output_dir)
             if output_dir.name != full_wandb_run_config:
                 training_args.output_dir = str(output_dir / full_wandb_run_config)
@@ -430,6 +460,8 @@ if __name__ == "__main__":
                 "teacher_reference_noise": script_args.teacher_reference_noise,
                 "teacher_reference_noise_std": script_args.teacher_reference_noise_std,
                 "reference_noise_on_prob": script_args.reference_noise_on_prob,
+                "teacher_reference_attn_bias": script_args.teacher_reference_attn_bias,
+                "teacher_reference_attn_bias_value": script_args.teacher_reference_attn_bias_value,
                 "corrector_mode": script_args.corrector_mode,
                 "draft_field": script_args.draft_field if script_args.corrector_mode else None,
                 "teacher_draft_field": script_args.teacher_draft_field or None,
@@ -541,6 +573,8 @@ if __name__ == "__main__":
         teacher_reference_noise=script_args.teacher_reference_noise,
         teacher_reference_noise_std=script_args.teacher_reference_noise_std,
         reference_noise_on_prob=script_args.reference_noise_on_prob,
+        teacher_reference_attn_bias=script_args.teacher_reference_attn_bias,
+        teacher_reference_attn_bias_value=script_args.teacher_reference_attn_bias_value,
     )
 
     if training_args.eval_strategy != "no":

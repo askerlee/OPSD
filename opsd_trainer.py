@@ -161,14 +161,21 @@ class OPSDTrainer(SFTTrainer):
         teacher_reference_noise: bool = False,
         teacher_reference_noise_std: float = 0.1,
         reference_noise_on_prob: float = 1,
+        teacher_reference_attn_bias: bool = False,
+        teacher_reference_attn_bias_value: float = -1.0,
     ):
         if not isfinite(teacher_reference_noise_std) or teacher_reference_noise_std < 0:
             raise ValueError("teacher_reference_noise_std must be finite and non-negative.")
         if not 0.0 <= reference_noise_on_prob <= 1.0:
             raise ValueError("reference_noise_on_prob must be between 0 and 1 inclusive.")
+        if not isfinite(teacher_reference_attn_bias_value):
+            raise ValueError("teacher_reference_attn_bias_value must be finite.")
         self.reference_noise_on_prob = reference_noise_on_prob
         self.teacher_reference_noise_std = (
             teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
+        )
+        self.teacher_reference_attn_bias = (
+            float(teacher_reference_attn_bias_value) if teacher_reference_attn_bias else 0.0
         )
         if self.teacher_reference_noise_std and reason_first and getattr(args, "use_vllm", False):
             raise ValueError("Teacher reference noise with reason_first requires Transformers, not vLLM.")
@@ -216,7 +223,9 @@ class OPSDTrainer(SFTTrainer):
                 corrector_mode=corrector_mode,
                 teacher_draft_field=teacher_draft_field,
                 teacher_guidance_mode=teacher_guidance_mode,
-                mask_teacher_reference=self.teacher_reference_noise_std > 0,
+                mask_teacher_reference=(
+                    self.teacher_reference_noise_std > 0 or self.teacher_reference_attn_bias != 0.0
+                ),
             )
 
         super().__init__(
@@ -283,6 +292,13 @@ class OPSDTrainer(SFTTrainer):
             print("FIXED TEACHER MODE ENABLED")
             print("Teacher will use the initial policy (base model without LoRA adapters)")
             print("Student will update with LoRA adapters")
+            print(f"{'='*80}\n")
+
+        if self.teacher_reference_attn_bias != 0.0:
+            print(f"\n{'='*80}")
+            print("TEACHER REFERENCE ATTENTION BIAS ENABLED")
+            print(f"Uniform pre-softmax bias on completion -> reference attention: {self.teacher_reference_attn_bias:g}")
+            print("Teacher forward will temporarily switch to SDPA with a 4D additive bias mask")
             print(f"{'='*80}\n")
 
         print(f"\n{'='*80}")
@@ -758,12 +774,30 @@ class OPSDTrainer(SFTTrainer):
         else:
             adapter_context = nullcontext()
 
-        with torch.no_grad(), adapter_context, self._noisy_teacher_reference(
-            model, inputs.get("teacher_reference_mask"), inputs.get("apply_reference_noise", True)
+        teacher_attention_mask = inputs["teacher_attention_mask"]
+        teacher_4d_attention_mask = None
+        if self.teacher_reference_attn_bias != 0.0:
+            unwrapped_teacher = self.accelerator.unwrap_model(model)
+            mask_dtype = unwrapped_teacher.get_input_embeddings().weight.dtype
+            teacher_4d_attention_mask = self._build_teacher_reference_biased_attention_mask(
+                teacher_attention_mask,
+                inputs.get("teacher_reference_mask"),
+                teacher_prompt_len,
+                mask_dtype,
+            )
+            teacher_attention_mask = teacher_4d_attention_mask
+
+        with (
+            torch.no_grad(),
+            adapter_context,
+            self._teacher_sdpa_attention(model),
+            self._noisy_teacher_reference(
+                model, inputs.get("teacher_reference_mask"), inputs.get("apply_reference_noise", True)
+            ),
         ):
             outputs_teacher = model(
                 input_ids=inputs["teacher_input_ids"],
-                attention_mask=inputs["teacher_attention_mask"],
+                attention_mask=teacher_attention_mask,
             )
 
             teacher_logits = outputs_teacher.logits[:, teacher_prompt_len - 1 : -1, :]
@@ -779,6 +813,8 @@ class OPSDTrainer(SFTTrainer):
                 del teacher_logits
 
             del outputs_teacher
+            if teacher_4d_attention_mask is not None:
+                del teacher_4d_attention_mask, teacher_attention_mask
             empty_cache()
 
         # === COMPUTE LOSS with only small tensors ===
@@ -906,6 +942,86 @@ class OPSDTrainer(SFTTrainer):
                 raise RuntimeError("The teacher forward did not call the input embedding layer.")
         finally:
             handle.remove()
+
+    @contextmanager
+    def _teacher_sdpa_attention(self, model):
+        """Temporarily switch model attention to SDPA so a 4D additive reference bias mask can be used."""
+        if self.teacher_reference_attn_bias == 0.0:
+            yield
+            return
+
+        unwrapped = self.accelerator.unwrap_model(model)
+        candidate_models = [unwrapped]
+        if hasattr(unwrapped, "get_base_model"):
+            try:
+                candidate_models.append(unwrapped.get_base_model())
+            except Exception:
+                pass
+
+        configs = []
+        seen_ids = set()
+        for m in candidate_models:
+            cfg = getattr(m, "config", None)
+            for sub_cfg in (cfg, getattr(cfg, "text_config", None)):
+                if sub_cfg is not None and id(sub_cfg) not in seen_ids and hasattr(sub_cfg, "_attn_implementation"):
+                    seen_ids.add(id(sub_cfg))
+                    configs.append(sub_cfg)
+
+        saved_impls = [(cfg, cfg._attn_implementation) for cfg in configs]
+        try:
+            for cfg in configs:
+                cfg._attn_implementation = "sdpa"
+            yield
+        finally:
+            for cfg, prev_impl in saved_impls:
+                cfg._attn_implementation = prev_impl
+
+    def _build_teacher_reference_biased_attention_mask(
+        self,
+        attention_mask: torch.Tensor,
+        reference_mask: torch.Tensor | None,
+        teacher_prompt_len: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """
+        Build a [B, 1, T, T] additive attention mask matching causal + padding masks,
+        plus a uniform bias on (query in completion scoring slice, key in teacher_reference_mask).
+        """
+        if reference_mask is None:
+            raise ValueError("Teacher reference attention bias requires teacher_reference_mask from the collator.")
+
+        batch_size, seq_len = attention_mask.shape
+        if reference_mask.shape[0] != batch_size or reference_mask.shape[1] > seq_len:
+            raise ValueError(
+                f"teacher_reference_mask shape {tuple(reference_mask.shape)} is incompatible with "
+                f"teacher_attention_mask shape {tuple(attention_mask.shape)}."
+            )
+
+        device = attention_mask.device
+        min_val = torch.finfo(dtype).min
+
+        causal = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
+        key_valid = attention_mask.bool()[:, None, None, :]
+        allowed = causal[None, None, :, :] & key_valid
+        # Only unmask the diagonal on completely empty rows (e.g., leading left-pad) to avoid softmax NaN
+        empty_rows = ~allowed.any(dim=-1, keepdim=True)
+        if empty_rows.any():
+            diag = torch.eye(seq_len, dtype=torch.bool, device=device)[None, None, :, :]
+            allowed = allowed | (diag & empty_rows)
+
+        mask_4d = torch.zeros((batch_size, 1, seq_len, seq_len), dtype=dtype, device=device)
+        mask_4d.masked_fill_(~allowed, min_val)
+
+        q_start = max(0, int(teacher_prompt_len) - 1)
+        q_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
+        q_mask[q_start:] = True
+
+        k_ref = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
+        k_ref[:, : reference_mask.shape[1]] = reference_mask.to(device=device, dtype=torch.bool)
+
+        pair_mask = q_mask[None, None, :, None] & k_ref[:, None, None, :] & allowed
+        mask_4d = mask_4d + pair_mask.to(dtype) * self.teacher_reference_attn_bias
+        return mask_4d
 
     def generate_teacher_reasoning(
         self,

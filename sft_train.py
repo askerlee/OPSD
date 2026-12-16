@@ -53,9 +53,6 @@ if __name__ == "__main__":
     # Extract model name from path (e.g., "Qwen3-1.7B" from "/home/siyanzhao/models/Qwen3-1.7B")
     model_name = model_args.model_name_or_path.split("/")[-1]
 
-    # Format learning rate (e.g., 2e-5 -> "2e-5" or 0.00002 -> "2e-5")
-    lr_str = f"{training_args.learning_rate:.0e}".replace("e-0", "e-")
-
     # Get number of processes from environment (set by accelerate launch)
     num_processes = int(os.environ.get("WORLD_SIZE", 1))
 
@@ -65,9 +62,7 @@ if __name__ == "__main__":
     )
 
     # Create concise run name
-    full_wandb_run_name = (
-        f"SFT_{model_name}_" f"lr{lr_str}_" f"bs{effective_batch_size}_" f"ep{training_args.num_train_epochs}"
-    )
+    full_wandb_run_name = f"SFT_{model_name}_ep{training_args.num_train_epochs}"
 
     ################
     # WandB Initialization

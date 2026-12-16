@@ -360,9 +360,6 @@ if __name__ == "__main__":
     ################
     # WandB Run Name & Output Directory
     ################
-    # Format learning rate (e.g., 2e-4 -> "2e-4" or 0.0002 -> "2e-4")
-    lr_str = f"{training_args.learning_rate:.0e}".replace("e-0", "e-")
-
     # Get number of processes from environment (set by accelerate launch)
     num_processes = int(os.environ.get("WORLD_SIZE", 1))
 
@@ -380,34 +377,28 @@ if __name__ == "__main__":
     )
     teacher_suffix = f"{noise_suffix}{ref_bias_suffix}"
     if script_args.run_config:
-        run_config = f"{script_args.run_config}{teacher_suffix}"
-        full_wandb_run_config = f"{run_config}_lr{lr_str}_bs{effective_batch_size}"
+        full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
         output_dir = Path(training_args.output_dir)
         if teacher_suffix and output_dir.name == script_args.run_config:
-            training_args.output_dir = str(output_dir.with_name(run_config))
-        elif not training_args.output_dir.rstrip("/").endswith(run_config):
-            training_args.output_dir = str(output_dir / run_config)
+            training_args.output_dir = str(output_dir.with_name(full_wandb_run_config))
+        elif not training_args.output_dir.rstrip("/").endswith(full_wandb_run_config):
+            training_args.output_dir = str(output_dir / full_wandb_run_config)
     else:
         # Extract model name from path (e.g., "Qwen3-1.7B" from "/home/siyanzhao/models/Qwen3-1.7B")
         model_name = model_args.model_name_or_path.split("/")[-1]
 
-        # Create concise run name
-        full_wandb_run_config = (
-            f"opsd_{model_name}_"
-            f"lr{lr_str}_"
-            f"bs{effective_batch_size}_"
-            f"tok{training_args.max_completion_length}"
-        )
-
-        # Add fixed_teacher to wandb name if enabled
+        run_suffix = f"tok{training_args.max_completion_length}"
         if script_args.fixed_teacher:
-            full_wandb_run_config += "_fixteach"
+            run_suffix += "_fixteach"
+        run_suffix += teacher_suffix
+        full_wandb_run_config = f"opsd_{model_name}_{run_suffix}"
 
         if teacher_suffix:
-            full_wandb_run_config += teacher_suffix
+            lr_str = f"{training_args.learning_rate:.0e}".replace("e-0", "e-")
+            checkpoint_dir_name = f"opsd_{model_name}_lr{lr_str}_bs{effective_batch_size}_{run_suffix}"
             output_dir = Path(training_args.output_dir)
-            if output_dir.name != full_wandb_run_config:
-                training_args.output_dir = str(output_dir / full_wandb_run_config)
+            if output_dir.name != checkpoint_dir_name:
+                training_args.output_dir = str(output_dir / checkpoint_dir_name)
 
     # Print configuration info
     print(f"\n{'='*80}")

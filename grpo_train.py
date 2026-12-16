@@ -139,9 +139,6 @@ if __name__ == "__main__":
     ################
     # WandB Run Name & Output Directory
     ################
-    # Format learning rate (e.g., 2e-5 -> "2e-5")
-    lr_str = f"{training_args.learning_rate:.0e}".replace("e-0", "e-")
-
     # Get number of processes from environment (set by accelerate launch)
     num_processes = int(os.environ.get("WORLD_SIZE", 1))
 
@@ -152,7 +149,7 @@ if __name__ == "__main__":
 
     # Use custom run_config if provided, otherwise generate automatic name
     if script_args.run_config:
-        full_wandb_run_name = f"{script_args.run_config}_lr{lr_str}_bs{effective_batch_size}"
+        full_wandb_run_name = script_args.run_config
         # Append run_config to output_dir if it doesn't already end with it
         if not training_args.output_dir.endswith(script_args.run_config):
             from pathlib import Path
@@ -165,8 +162,6 @@ if __name__ == "__main__":
         # Create concise run name
         full_wandb_run_name = (
             f"GRPO_{model_name}_"
-            f"lr{lr_str}_"
-            f"bs{effective_batch_size}_"
             f"gen{training_args.num_generations}_"
             f"temp{training_args.temperature}"
         )

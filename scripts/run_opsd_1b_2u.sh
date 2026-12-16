@@ -21,9 +21,9 @@ OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --gradient_accumulation_steps 4 \
     --output_dir "${OPSD_OUTPUT_DIR:-output/}" \
     --run_config qwen31b_gen1024_forkl \
-    --max_steps "${OPSD_MAX_STEPS:-150}" \
+    --max_steps "${OPSD_MAX_STEPS:-300}" \
     --max_completion_length 1024 \
-    --save_steps 25 \
+    --save_steps 50 \
     --logging_steps 2 \
     --attn_implementation flash_attention_2 \
     --torch_dtype bfloat16 \

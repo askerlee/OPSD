@@ -106,7 +106,9 @@ def evaluation_metric_names(dataset_name):
     return f"{dataset_name}-acc", f"{dataset_name}-completed-generations"
 
 
-def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_request, *, dataset_name, wandb_run=None):
+def generate_graded_answers(
+    llm, prompts, sampling_params, ground_truths, lora_request, *, dataset_name, wandb_run=None, standalone=False
+):
     engine = llm.llm_engine
     val_n = sampling_params.n
     accuracy_label = "Accuracy" if val_n == 1 else f"Avg@{val_n}"
@@ -118,7 +120,7 @@ def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_r
     num_correct = num_completed = input_tokens = output_tokens = 0
     with tqdm(
         total=len(prompts) * val_n,
-        desc="Processed prompts",
+        desc="Completed generations",
         dynamic_ncols=True,
         postfix=f"{accuracy_label}: n/a",
     ) as progress:
@@ -151,7 +153,11 @@ def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_r
                 )
                 progress.update(len(generations))
                 if wandb_run is not None:
-                    wandb_run.log({progress_metric: num_completed, accuracy_metric: 100 * accuracy})
+                    wandb_run.log(
+                        {progress_metric: num_completed, accuracy_metric: 100 * accuracy},
+                        step=num_completed if standalone else None,
+                        commit=True,
+                    )
 
     return [graded_answers[idx] for idx in range(len(prompts))]
 
@@ -258,6 +264,7 @@ def evaluate_math500(
     enable_thinking: bool = True,
     val_n: int = 1,
     wandb_run=None,
+    standalone=False,
 ):
     """
     Evaluate model on MATH500 or other datasets using Qwen3 thinking mode with best practices.
@@ -454,7 +461,7 @@ def evaluate_math500(
 
     graded_answers = generate_graded_answers(
         llm, all_prompts, sampling_params, all_gt_answers, lora_request,
-        dataset_name=dataset_name, wandb_run=wandb_run,
+        dataset_name=dataset_name, wandb_run=wandb_run, standalone=standalone,
     )
 
     # Process results
@@ -854,6 +861,7 @@ def main():
             enable_thinking=args.enable_thinking,
             val_n=args.val_n,
             wandb_run=wandb_run,
+            standalone=args.standalone,
         )
 
     print("\n" + "=" * 70)

@@ -21,9 +21,18 @@ fi
 VAL_N="${VAL_N:-12}"
 datasets=()
 steps=()
+tracking_args=(--standalone)
 
 while (( $# )); do
     case "$1" in
+        --standalone)
+            tracking_args=(--standalone)
+            shift
+            ;;
+        --resume-training)
+            tracking_args=()
+            shift
+            ;;
         --dataset)
             if [[ -z "${2:-}" || "$2" == -* ]]; then
                 printf '%s requires a dataset name.\n' "$1" >&2
@@ -62,6 +71,7 @@ evaluate() {
         --val_n "$VAL_N" \
         --temperature 1.0 \
         --tensor_parallel_size "$TENSOR_PARALLEL_SIZE" \
+        "${tracking_args[@]}" \
         "$@"
 }
 

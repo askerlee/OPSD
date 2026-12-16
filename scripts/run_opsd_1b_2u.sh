@@ -56,5 +56,5 @@ if [[ -n "$eval_handoff" ]]; then
     SKIP_BASELINE=1 EXP_DIR="${eval_info[0]}" BASE_MODEL="${BASE_MODEL:-${eval_info[2]}}" \
         OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
         OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
-        bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" "${eval_info[1]}"
+        bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" --resume-training "${eval_info[1]}"
 fi

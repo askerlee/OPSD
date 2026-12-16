@@ -595,17 +595,17 @@ def evaluation_tracking(args):
     project = os.environ.get("OPSD_EVAL_WANDB_PROJECT")
     run_id = os.environ.get("OPSD_EVAL_WANDB_TRAIN_RUN_ID")
     experiment_dir = os.environ.get("OPSD_EVAL_WANDB_EXP_DIR")
-    if not project or not (run_id or experiment_dir):
+    if not args.standalone and (not project or not (run_id or experiment_dir)):
         return nullcontext()
 
     import wandb
 
     mode = wandb.setup().settings.mode
-    if mode in {"offline", "dryrun", "disabled"}:
-        print(f"W&B is {mode}; evaluation accuracy will not be appended to the training run.", file=sys.stderr)
+    if mode == "disabled" or (not args.standalone and mode in {"offline", "dryrun"}):
+        print(f"W&B is {mode}; continuing evaluation without W&B tracking.", file=sys.stderr)
         return nullcontext()
 
-    if not run_id:
+    if not args.standalone and not run_id:
         from wandb_run_lookup import find_training_run
 
         wandb_dir = os.environ.get("WANDB_DIR")
@@ -620,13 +620,28 @@ def evaluation_tracking(args):
             return nullcontext()
 
     entity = os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None
+    if args.standalone:
+        checkpoint = Path(args.checkpoint_dir) if args.checkpoint_dir else None
+        if experiment_dir:
+            experiment_name = Path(experiment_dir).name
+        elif checkpoint and checkpoint.parent.name:
+            experiment_name = checkpoint.parent.name
+        else:
+            experiment_name = Path(args.base_model).name
+        checkpoint_name = checkpoint.name if checkpoint else "baseline"
+        run_name = f"{experiment_name}-{checkpoint_name}-{args.dataset}"
     try:
-        run = wandb.init(id=run_id, project=project, entity=entity, resume="must")
+        if args.standalone:
+            run = wandb.init(project=project or "OPSD", entity=entity, name=run_name)
+        else:
+            run = wandb.init(id=run_id, project=project, entity=entity, resume="must")
     except wandb.errors.UsageError as error:
+        action = (
+            f"start standalone evaluation run {run_name!r} in project {(project or 'OPSD')!r}"
+            if args.standalone else f"resume training run {run_id!r} in project {project!r}"
+        )
         print(
-            f"W&B could not resume training run {run_id!r} in project {project!r}: {error}\n"
-            "Continuing evaluation without W&B tracking. Check OPSD_EVAL_WANDB_TRAIN_RUN_ID, "
-            "OPSD_EVAL_WANDB_PROJECT, and OPSD_EVAL_WANDB_ENTITY to enable tracking.",
+            f"W&B could not {action}: {error}\nContinuing evaluation without W&B tracking.",
             file=sys.stderr,
         )
         return nullcontext()
@@ -643,6 +658,7 @@ def evaluation_tracking(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate models on MATH tasks with Qwen3 thinking mode")
+    parser.add_argument("--standalone", action="store_true", help="Create a separate W&B evaluation run.")
     parser.add_argument(
         "--base_model",
         type=str,

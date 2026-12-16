@@ -75,7 +75,9 @@ bash run_eval.sh
 
 The launcher defaults to `aime24`. Repeat `--dataset` to evaluate datasets in order, for example `bash run_eval.sh --dataset aime25 --dataset math500 25 50`. Set `BASE_MODEL` to select the model or `EXP_DIR` to override the inferred experiment directory.
 
-Online W&B tracking resumes an existing run in project `OPSD`. The evaluator searches local `wandb/run-*` logs for the newest training run whose saved `output_dir` matches `EXP_DIR`. It checks the current directory and repository root by default; set `WANDB_DIR` to the parent of `wandb/` if your training logs are elsewhere. Set `OPSD_EVAL_WANDB_TRAIN_RUN_ID` to bypass discovery, and override `OPSD_EVAL_WANDB_PROJECT` or `OPSD_EVAL_WANDB_ENTITY` if needed. If no local run matches or W&B rejects the resume, evaluation warns and continues without tracking. Set `WANDB_MODE=disabled` to skip tracking explicitly.
+By default, the launcher creates a standalone W&B run in project `OPSD` for each dataset and checkpoint. For example, `SKIP_BASELINE=1 EXP_DIR=output/my-experiment bash eval/run_eval.sh --dataset aime25 400` creates `my-experiment-checkpoint-400-aime25`. A standalone baseline uses `baseline` in place of `checkpoint-400`. Set `WANDB_MODE=disabled` to skip tracking, or override `OPSD_EVAL_WANDB_PROJECT` or `OPSD_EVAL_WANDB_ENTITY` to change the destination.
+
+Pass `--resume-training` to log to an existing training run instead. Set `OPSD_EVAL_WANDB_TRAIN_RUN_ID` to select the run explicitly. Otherwise, the evaluator searches local `wandb/run-*` logs for the newest training run whose saved `output_dir` matches `EXP_DIR`. It checks the current directory and repository root by default; set `WANDB_DIR` to the parent of `wandb/` if your training logs are elsewhere. If no local run matches or W&B rejects the resume, evaluation warns and continues without tracking.
 
 Progressive accuracy is logged as `<dataset>-acc` (for example, `aime25-acc` or `aime24-acc`) against `<dataset>-completed-generations`. Baseline and checkpoint evaluations of the same dataset share that dataset's series within a run.
 

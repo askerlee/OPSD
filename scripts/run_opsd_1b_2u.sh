@@ -20,7 +20,7 @@ OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --gradient_checkpointing \
     --gradient_accumulation_steps 4 \
     --output_dir "${OPSD_OUTPUT_DIR:-output/}" \
-    --run_config qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005 \
+    --run_config qwen31b_gen1024_forkl \
     --max_steps "${OPSD_MAX_STEPS:-150}" \
     --max_completion_length 1024 \
     --save_steps 25 \

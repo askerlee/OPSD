@@ -5,13 +5,12 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BASE_MODEL="${BASE_MODEL:-Qwen/Qwen3-1.7B}"
 model_name="$(basename -- "$BASE_MODEL")"
 model_tag="${model_name,,}"
-clip_suffix=005
 case "$model_tag" in
     qwen3-1.7b) model_tag=qwen31b ;;
     qwen3-4b) model_tag=qwen34b ;;
-    qwen3-8b) model_tag=qwen38b; clip_suffix=006 ;;
+    qwen3-8b) model_tag=qwen38b ;;
 esac
-EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/${model_tag}_gen1024_fixteacher_temp11_forwardbeta0_clip${clip_suffix}}"
+EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/${model_tag}_gen1024_forkl}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 VAL_N="${VAL_N:-12}"
 datasets=()

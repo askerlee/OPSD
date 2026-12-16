@@ -11,7 +11,7 @@ accelerate launch \
     --gradient_checkpointing \
     --gradient_accumulation_steps 2 \
     --output_dir  /data0/siyanz/opsd/ \
-    --run_config qwen38b_gen1024_both_nonthink_fixteacher_temp11_forwardbeta0_clip1e-7 \
+    --run_config qwen38b_gen1024_both_nonthink_forkl_clip1e-7 \
     --num_train_epochs 30 \
     --max_completion_length 1024 \
     --save_steps 25 \

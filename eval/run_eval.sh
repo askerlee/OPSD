@@ -11,6 +11,8 @@ case "$model_tag" in
     qwen3-8b) model_tag=qwen38b ;;
 esac
 EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/${model_tag}_gen1024_forkl}"
+export OPSD_EVAL_WANDB_PROJECT="${OPSD_EVAL_WANDB_PROJECT:-OPSD}"
+export OPSD_EVAL_WANDB_TRAIN_RUN_ID="${OPSD_EVAL_WANDB_TRAIN_RUN_ID:-$(basename -- "$EXP_DIR")}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 VAL_N="${VAL_N:-12}"
 datasets=()

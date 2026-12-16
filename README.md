@@ -75,6 +75,8 @@ bash run_eval.sh
 
 The launcher defaults to `aime24`. Repeat `--dataset` to evaluate datasets in order, for example `bash run_eval.sh --dataset aime25 --dataset math500 25 50`. Set `BASE_MODEL` to select the model or `EXP_DIR` to override the inferred experiment directory.
 
+Online W&B tracking resumes an existing run in project `OPSD` using the last directory name in `EXP_DIR` as the run ID. Override either default with `OPSD_EVAL_WANDB_PROJECT` or `OPSD_EVAL_WANDB_TRAIN_RUN_ID`.
+
 ### Evaluation Results across Tasks on Qwen3-1.7B
 
 ## Thinking Mode Eval:

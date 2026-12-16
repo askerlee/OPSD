@@ -102,10 +102,15 @@ def grade_answer(predicted: str, ground_truth: str) -> bool:
         return pred_norm == gt_norm
 
 
-def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_request, wandb_run=None):
+def evaluation_metric_names(dataset_name):
+    return f"{dataset_name}-acc", f"{dataset_name}-completed-generations"
+
+
+def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_request, *, dataset_name, wandb_run=None):
     engine = llm.llm_engine
     val_n = sampling_params.n
     accuracy_label = "Accuracy" if val_n == 1 else f"Avg@{val_n}"
+    accuracy_metric, progress_metric = evaluation_metric_names(dataset_name)
     for idx, prompt in enumerate(prompts):
         engine.add_request(str(idx), prompt, sampling_params, lora_request=lora_request)
 
@@ -146,7 +151,7 @@ def generate_graded_answers(llm, prompts, sampling_params, ground_truths, lora_r
                 )
                 progress.update(len(generations))
                 if wandb_run is not None:
-                    wandb_run.log({"eval/completed_generations": num_completed, "eval/accuracy": 100 * accuracy})
+                    wandb_run.log({progress_metric: num_completed, accuracy_metric: 100 * accuracy})
 
     return [graded_answers[idx] for idx in range(len(prompts))]
 
@@ -448,7 +453,8 @@ def evaluate_math500(
     print("=" * 70 + "\n")
 
     graded_answers = generate_graded_answers(
-        llm, all_prompts, sampling_params, all_gt_answers, lora_request, wandb_run=wandb_run
+        llm, all_prompts, sampling_params, all_gt_answers, lora_request,
+        dataset_name=dataset_name, wandb_run=wandb_run,
     )
 
     # Process results
@@ -629,8 +635,9 @@ def evaluation_tracking(args):
         "eval/dataset": args.dataset,
         "eval/val_n": args.val_n,
     })
-    run.define_metric("eval/completed_generations")
-    run.define_metric("eval/accuracy", step_metric="eval/completed_generations")
+    accuracy_metric, progress_metric = evaluation_metric_names(args.dataset)
+    run.define_metric(progress_metric)
+    run.define_metric(accuracy_metric, step_metric=progress_metric)
     return run
 
 

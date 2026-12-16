@@ -77,6 +77,8 @@ The launcher defaults to `aime24`. Repeat `--dataset` to evaluate datasets in or
 
 Online W&B tracking resumes an existing run in project `OPSD`. The evaluator searches local `wandb/run-*` logs for the newest training run whose saved `output_dir` matches `EXP_DIR`. It checks the current directory and repository root by default; set `WANDB_DIR` to the parent of `wandb/` if your training logs are elsewhere. Set `OPSD_EVAL_WANDB_TRAIN_RUN_ID` to bypass discovery, and override `OPSD_EVAL_WANDB_PROJECT` or `OPSD_EVAL_WANDB_ENTITY` if needed. If no local run matches or W&B rejects the resume, evaluation warns and continues without tracking. Set `WANDB_MODE=disabled` to skip tracking explicitly.
 
+Progressive accuracy is logged as `<dataset>-acc` (for example, `aime25-acc` or `aime24-acc`) against `<dataset>-completed-generations`. Baseline and checkpoint evaluations of the same dataset share that dataset's series within a run.
+
 ### Evaluation Results across Tasks on Qwen3-1.7B
 
 ## Thinking Mode Eval:

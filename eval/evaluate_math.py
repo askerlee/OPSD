@@ -588,7 +588,8 @@ def evaluate_math500(
 def evaluation_tracking(args):
     project = os.environ.get("OPSD_EVAL_WANDB_PROJECT")
     run_id = os.environ.get("OPSD_EVAL_WANDB_TRAIN_RUN_ID")
-    if not project or not run_id:
+    experiment_dir = os.environ.get("OPSD_EVAL_WANDB_EXP_DIR")
+    if not project or not (run_id or experiment_dir):
         return nullcontext()
 
     import wandb
@@ -597,6 +598,20 @@ def evaluation_tracking(args):
     if mode in {"offline", "dryrun", "disabled"}:
         print(f"W&B is {mode}; evaluation accuracy will not be appended to the training run.", file=sys.stderr)
         return nullcontext()
+
+    if not run_id:
+        from wandb_run_lookup import find_training_run
+
+        wandb_dir = os.environ.get("WANDB_DIR")
+        roots = [Path(wandb_dir)] if wandb_dir else [Path.cwd(), Path(__file__).resolve().parents[1]]
+        run_id = find_training_run(Path(experiment_dir), [root / "wandb" for root in roots])
+        if not run_id:
+            print(
+                f"No local W&B training run matched {experiment_dir!r}. "
+                "Set WANDB_DIR or OPSD_EVAL_WANDB_TRAIN_RUN_ID to enable tracking.",
+                file=sys.stderr,
+            )
+            return nullcontext()
 
     entity = os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None
     try:

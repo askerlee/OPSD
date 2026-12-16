@@ -12,7 +12,7 @@ case "$model_tag" in
 esac
 EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/${model_tag}_gen1024_forkl}"
 export OPSD_EVAL_WANDB_PROJECT="${OPSD_EVAL_WANDB_PROJECT:-OPSD}"
-export OPSD_EVAL_WANDB_TRAIN_RUN_ID="${OPSD_EVAL_WANDB_TRAIN_RUN_ID:-$(basename -- "$EXP_DIR")}"
+export OPSD_EVAL_WANDB_EXP_DIR="$EXP_DIR"
 TENSOR_PARALLEL_SIZE=1
 if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
     IFS=, read -r -a visible_devices <<< "$CUDA_VISIBLE_DEVICES"

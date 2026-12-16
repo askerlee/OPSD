@@ -631,7 +631,7 @@ def evaluation_tracking(args):
         checkpoint_name = checkpoint.name if checkpoint else "baseline"
         checkpoint_prefix, _, checkpoint_iter = checkpoint_name.partition("-")
         if checkpoint_prefix == "checkpoint" and checkpoint_iter.isdecimal():
-            checkpoint_name = f"iter-{checkpoint_iter}"
+            checkpoint_name = f"iter{checkpoint_iter}"
         run_name = f"{experiment_name}-{checkpoint_name}-{args.dataset}"
     try:
         if args.standalone:

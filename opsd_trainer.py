@@ -19,7 +19,7 @@ import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from math import isfinite
+from math import isfinite, log, log1p
 from typing import Any, Optional
 
 import torch
@@ -83,6 +83,111 @@ if is_rich_available():
     from rich.text import Text
 
 
+VALID_JSD_CLIP_MODES = ("pointwise", "bregman_log1p", "bregman_clamp")
+
+
+class _ChunkedBregmanJSDLoss(torch.autograd.Function):
+    """Memory-efficient float32 chunked per-vocab non-negative Bregman JSD/KL loss."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        student_logits: torch.Tensor,
+        teacher_logits: torch.Tensor,
+        beta: float,
+        temperature: float,
+        top_k: int | None,
+        token_clip: float,
+        clip_mode: str,
+        logits_are_probs: bool,
+        denom: float,
+        chunk_size: int = 512,
+    ) -> torch.Tensor:
+        num_tokens = student_logits.size(0)
+        needs_grad = student_logits.requires_grad
+        grad_student = torch.empty_like(student_logits) if needs_grad else None
+        total_loss = student_logits.new_zeros((), dtype=torch.float32)
+
+        for start in range(0, num_tokens, chunk_size):
+            end = min(start + chunk_size, num_tokens)
+            s_chunk = student_logits[start:end].float()
+            t_chunk = teacher_logits[start:end].float()
+            topk_idx = None
+
+            if logits_are_probs:
+                s_prob = s_chunk.clamp_min(1e-8)
+                t_prob = t_chunk.clamp_min(1e-8)
+                s_logp = s_prob.log()
+                t_logp = t_prob.log()
+            else:
+                s_scaled = s_chunk / temperature
+                t_scaled = t_chunk / temperature
+                if top_k is not None and top_k > 0:
+                    _, topk_idx = torch.topk(t_scaled, k=top_k, dim=-1)
+                    s_scaled = torch.gather(s_scaled, dim=-1, index=topk_idx)
+                    t_scaled = torch.gather(t_scaled, dim=-1, index=topk_idx)
+                s_logp = F.log_softmax(s_scaled, dim=-1)
+                t_logp = F.log_softmax(t_scaled, dim=-1)
+                s_prob = s_logp.exp()
+                t_prob = t_logp.exp()
+
+            if beta == 0.0:
+                kl_term = torch.where(t_prob > 0, t_prob * (t_logp - s_logp), torch.zeros_like(t_prob))
+                b = (kl_term - t_prob + s_prob).clamp_min(0.0)
+                db_dlogps = s_prob - t_prob
+            elif beta == 1.0:
+                kl_term = torch.where(s_prob > 0, s_prob * (s_logp - t_logp), torch.zeros_like(s_prob))
+                b = (kl_term - s_prob + t_prob).clamp_min(0.0)
+                db_dlogps = kl_term
+            else:
+                m_logp = torch.logsumexp(
+                    torch.stack([s_logp + log1p(-beta), t_logp + log(beta)]),
+                    dim=0,
+                )
+                t_term = torch.where(t_prob > 0, t_prob * (t_logp - m_logp), torch.zeros_like(t_prob))
+                s_term = torch.where(s_prob > 0, s_prob * (s_logp - m_logp), torch.zeros_like(s_prob))
+                b = (beta * t_term + (1.0 - beta) * s_term).clamp_min(0.0)
+                db_dlogps = (1.0 - beta) * s_term
+
+            if clip_mode == "bregman_log1p":
+                damped = token_clip * torch.log1p(b / token_clip)
+                weight = 1.0 / (1.0 + b / token_clip)
+            else:
+                damped = b.clamp(max=token_clip)
+                weight = (b < token_clip).to(b.dtype)
+
+            total_loss = total_loss + damped.sum()
+
+            if needs_grad:
+                g = weight * db_dlogps
+                if logits_are_probs:
+                    grad_chunk = torch.where(s_chunk > 1e-8, g / s_prob, torch.zeros_like(g))
+                    grad_student[start:end] = grad_chunk.to(student_logits.dtype)
+                else:
+                    grad_scaled = (g - s_prob * g.sum(dim=-1, keepdim=True)) / temperature
+                    if topk_idx is not None:
+                        grad_full = torch.zeros_like(s_chunk, dtype=student_logits.dtype)
+                        grad_full.scatter_(dim=-1, index=topk_idx, src=grad_scaled.to(student_logits.dtype))
+                        grad_student[start:end] = grad_full
+                    else:
+                        grad_student[start:end] = grad_scaled.to(student_logits.dtype)
+
+        ctx.denom = denom
+        if needs_grad:
+            ctx.save_for_backward(grad_student)
+        else:
+            ctx.save_for_backward()
+        return (total_loss / denom).to(student_logits.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.saved_tensors:
+            return (None,) * 10
+        (grad_student,) = ctx.saved_tensors
+        scale = (grad_output.float() / ctx.denom).to(grad_student.dtype)
+        return grad_student * scale, None, None, None, None, None, None, None, None, None
+
+
 class EMAUpdateCallback(TrainerCallback):
     """Update EMA teacher weights after each optimizer step."""
 
@@ -142,6 +247,7 @@ class OPSDTrainer(SFTTrainer):
         reason_first: bool = False,
         top_k_loss: int | None = None,
         jsd_token_clip: float | None = None,
+        jsd_clip_mode: str = "pointwise",
         use_ema_teacher: bool = False,
         ema_decay: float = 0.999,
         student_thinking: bool = False,
@@ -170,6 +276,12 @@ class OPSDTrainer(SFTTrainer):
             raise ValueError("reference_noise_on_prob must be between 0 and 1 inclusive.")
         if not isfinite(teacher_reference_attn_bias_value):
             raise ValueError("teacher_reference_attn_bias_value must be finite.")
+        if jsd_clip_mode not in VALID_JSD_CLIP_MODES:
+            raise ValueError(
+                f"Invalid jsd_clip_mode={jsd_clip_mode!r}. Expected one of {VALID_JSD_CLIP_MODES}."
+            )
+        if jsd_token_clip is not None and (not isfinite(jsd_token_clip) or jsd_token_clip <= 0):
+            raise ValueError("jsd_token_clip must be finite and positive when specified.")
         self.reference_noise_on_prob = reference_noise_on_prob
         self.teacher_reference_noise_std = (
             teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
@@ -255,6 +367,7 @@ class OPSDTrainer(SFTTrainer):
         self.reason_first = reason_first
         self.top_k_loss = top_k_loss
         self.jsd_token_clip = jsd_token_clip
+        self.jsd_clip_mode = jsd_clip_mode
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
         self.opsd_loss_weight = opsd_loss_weight
@@ -299,6 +412,12 @@ class OPSDTrainer(SFTTrainer):
             print("TEACHER REFERENCE ATTENTION BIAS ENABLED")
             print(f"Uniform pre-softmax bias on completion -> reference attention: {self.teacher_reference_attn_bias:g}")
             print("Teacher forward will temporarily switch to SDPA with a 4D additive bias mask")
+            print(f"{'='*80}\n")
+
+        if self.jsd_token_clip is not None and self.jsd_clip_mode != "pointwise":
+            print(f"\n{'='*80}")
+            print("NON-NEGATIVE PER-VOCAB BREGMAN JSD CLIPPING ENABLED")
+            print(f"Mode: {self.jsd_clip_mode}, clip threshold: {self.jsd_token_clip:g}")
             print(f"{'='*80}\n")
 
         print(f"\n{'='*80}")
@@ -483,6 +602,7 @@ class OPSDTrainer(SFTTrainer):
         logits_are_probs=False,
         top_k=None,
         token_clip=None,
+        clip_mode="pointwise",
     ):
         """
         Compute the generalized Jensen-Shannon Divergence loss for knowledge distillation using F.kl_div. See Eq. (1)
@@ -508,10 +628,103 @@ class OPSDTrainer(SFTTrainer):
                 and focuses distillation on the teacher's most probable tokens. (default: None = full vocabulary)
             token_clip:
                 if set, clips per-token divergence values to this maximum before reduction. Prevents style tokens from dominating the gradient signal over math tokens.
+            clip_mode:
+                Clipping mode when token_clip is set: 'pointwise' (upstream signed per-vocab clamp),
+                'bregman_log1p' (non-negative per-vocab Bregman divergence with smooth clip * log1p(b / clip)),
+                or 'bregman_clamp' (non-negative per-vocab Bregman divergence with hard clamp(max=clip)).
 
         Returns:
             loss: Scalar tensor with the generalized JSD loss
         """
+        if clip_mode not in VALID_JSD_CLIP_MODES:
+            raise ValueError(f"Invalid clip_mode={clip_mode!r}. Expected one of {VALID_JSD_CLIP_MODES}.")
+
+        if token_clip is not None and clip_mode != "pointwise":
+            if not isfinite(token_clip) or token_clip <= 0:
+                raise ValueError("token_clip must be finite and positive for Bregman clipping modes.")
+            beta_f = float(beta)
+            if not 0.0 <= beta_f <= 1.0:
+                raise ValueError(f"beta must be in [0, 1], got {beta_f}.")
+
+            if not teacher_logits.requires_grad and reduction in ("batchmean", "sum", "mean"):
+                if labels is not None:
+                    mask = labels != -100
+                    num_valid = int(mask.sum().item())
+                    if num_valid == 0:
+                        return student_logits.sum() * 0.0
+                    s_flat = student_logits[mask]
+                    t_flat = teacher_logits[mask]
+                    denom = float(num_valid) if reduction == "batchmean" else 1.0
+                else:
+                    s_flat = student_logits.reshape(-1, student_logits.size(-1))
+                    t_flat = teacher_logits.reshape(-1, teacher_logits.size(-1))
+                    num_valid = s_flat.size(0)
+                    denom = float(student_logits.size(0)) if reduction == "batchmean" else 1.0
+
+                if reduction == "mean":
+                    vocab_eff = min(top_k, s_flat.size(-1)) if (top_k is not None and top_k > 0) else s_flat.size(-1)
+                    denom = float(num_valid * vocab_eff)
+
+                return _ChunkedBregmanJSDLoss.apply(
+                    s_flat,
+                    t_flat,
+                    beta_f,
+                    float(temperature),
+                    top_k,
+                    float(token_clip),
+                    clip_mode,
+                    logits_are_probs,
+                    denom,
+                )
+
+            # Fallback for teacher_logits.requires_grad=True or reduction="none"
+            s_fp32 = student_logits.float()
+            t_fp32 = teacher_logits.float()
+            if logits_are_probs:
+                s_prob = s_fp32.clamp_min(1e-8)
+                t_prob = t_fp32.clamp_min(1e-8)
+                s_logp = s_prob.log()
+                t_logp = t_prob.log()
+            else:
+                s_scaled = s_fp32 / temperature
+                t_scaled = t_fp32 / temperature
+                if top_k is not None and top_k > 0:
+                    _, top_k_indices = torch.topk(t_scaled, k=top_k, dim=-1)
+                    s_scaled = torch.gather(s_scaled, dim=-1, index=top_k_indices)
+                    t_scaled = torch.gather(t_scaled, dim=-1, index=top_k_indices)
+                s_logp = F.log_softmax(s_scaled, dim=-1)
+                t_logp = F.log_softmax(t_scaled, dim=-1)
+                s_prob = s_logp.exp()
+                t_prob = t_logp.exp()
+
+            if beta_f == 0.0:
+                kl_term = torch.where(t_prob > 0, t_prob * (t_logp - s_logp), torch.zeros_like(t_prob))
+                b = (kl_term - t_prob + s_prob).clamp_min(0.0)
+            elif beta_f == 1.0:
+                kl_term = torch.where(s_prob > 0, s_prob * (s_logp - t_logp), torch.zeros_like(s_prob))
+                b = (kl_term - s_prob + t_prob).clamp_min(0.0)
+            else:
+                m_logp = torch.logsumexp(
+                    torch.stack([s_logp + log1p(-beta_f), t_logp + log(beta_f)]),
+                    dim=0,
+                )
+                t_term = torch.where(t_prob > 0, t_prob * (t_logp - m_logp), torch.zeros_like(t_prob))
+                s_term = torch.where(s_prob > 0, s_prob * (s_logp - m_logp), torch.zeros_like(s_prob))
+                b = (beta_f * t_term + (1.0 - beta_f) * s_term).clamp_min(0.0)
+
+            jsd = token_clip * torch.log1p(b / token_clip) if clip_mode == "bregman_log1p" else b.clamp(max=token_clip)
+            if labels is not None:
+                mask = labels != -100
+                jsd = jsd[mask]
+            if reduction == "batchmean":
+                out = jsd.sum() / mask.sum() if labels is not None else jsd.sum() / jsd.size(0)
+            elif reduction == "sum":
+                out = jsd.sum()
+            elif reduction == "mean":
+                out = jsd.mean()
+            else:
+                out = jsd
+            return out.to(student_logits.dtype)
 
         if logits_are_probs:
             student_log_probs = torch.log(student_logits.clamp_min(1e-8))
@@ -857,6 +1070,7 @@ class OPSDTrainer(SFTTrainer):
                 temperature=self.temperature,  # Let the function handle temperature
                 top_k=self.top_k_loss,
                 token_clip=self.jsd_token_clip,
+                clip_mode=self.jsd_clip_mode,
             )
             del student_logits_for_loss, teacher_logits_for_loss
 

@@ -118,6 +118,15 @@ class CustomScriptArguments(ScriptArguments):
             "extremely high-loss stylistic tokens from dominating the training signal. Set to 0 for no clipping."
         },
     )
+    jsd_clip_mode: str = field(
+        default="pointwise",
+        metadata={
+            "help": "How jsd_token_clip is applied when > 0. "
+            "'pointwise' (default) keeps upstream signed per-vocab clamping jsd.clamp(max=clip). "
+            "'bregman_log1p' applies smooth non-negative per-vocab Bregman damping clip * log1p(b / clip) before summing. "
+            "'bregman_clamp' applies hard non-negative per-vocab Bregman clamping b.clamp(max=clip) before summing."
+        },
+    )
 
     use_ema_teacher: bool = field(
         default=False,
@@ -375,7 +384,12 @@ if __name__ == "__main__":
         if script_args.teacher_reference_attn_bias
         else ""
     )
-    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}"
+    clip_mode_suffix = (
+        f"_{script_args.jsd_clip_mode}"
+        if script_args.jsd_token_clip > 0 and script_args.jsd_clip_mode != "pointwise"
+        else ""
+    )
+    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{clip_mode_suffix}"
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
         output_dir = Path(training_args.output_dir)
@@ -443,6 +457,8 @@ if __name__ == "__main__":
                 "use_tinker_loss": script_args.use_tinker_loss,
                 "fixed_teacher": script_args.fixed_teacher,
                 "top_k_loss": script_args.top_k_loss if script_args.top_k_loss > 0 else None,
+                "jsd_token_clip": script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
+                "jsd_clip_mode": script_args.jsd_clip_mode,
                 "use_ema_teacher": script_args.use_ema_teacher,
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
                 "opsd_loss_weight": script_args.opsd_loss_weight,
@@ -545,6 +561,7 @@ if __name__ == "__main__":
         reason_first=script_args.reason_first,
         top_k_loss=script_args.top_k_loss if script_args.top_k_loss > 0 else None,
         jsd_token_clip=script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
+        jsd_clip_mode=script_args.jsd_clip_mode,
         use_ema_teacher=script_args.use_ema_teacher,
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,

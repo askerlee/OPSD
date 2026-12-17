@@ -112,7 +112,7 @@ class CustomScriptArguments(ScriptArguments):
         },
     )
     jsd_token_clip: float = field(
-        default=0.05,
+        default=1.0,
         metadata={
             "help": "Clip the JSD loss for each token to a maximum value. This can improve stability by preventing "
             "extremely high-loss stylistic tokens from dominating the training signal. Set to 0 for no clipping."

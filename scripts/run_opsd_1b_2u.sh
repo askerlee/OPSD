@@ -11,7 +11,7 @@ OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --config_file accelerate.yaml \
     --num_processes 2 \
     --gradient_accumulation_steps 4 \
-    --main_process_port 12949 \
+    --main_process_port "${MAIN_PROCESS_PORT:-12949}" \
     opsd_train.py \
     --model_name_or_path Qwen/Qwen3-1.7B \
     --learning_rate 5e-6 \

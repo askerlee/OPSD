@@ -33,6 +33,5 @@ accelerate launch \
     --top_k 20 \
     --lmbda 1 \
     --fixed_teacher \
-    --jsd_token_clip 0.05 \
     --wandb_project OPSD \
     "$@"

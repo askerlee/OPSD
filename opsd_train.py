@@ -265,7 +265,21 @@ class CustomScriptArguments(ScriptArguments):
         default=-2.0,
         metadata={
             "help": "Additive pre-softmax attention logit bias on completion -> teacher reference attention "
-            "when teacher_reference_attn_bias is enabled (e.g., -1.0)."
+            "when teacher_reference_attn_bias is enabled (e.g., -1.0, -2.0, -4.0)."
+        },
+    )
+    teacher_meta_field: str = field(
+        default="",
+        metadata={
+            "help": "Optional dataset column containing a terse formula-dense strategy sketch shown to the teacher "
+            "before the raw reference solution (e.g., 'meta_sketch')."
+        },
+    )
+    teacher_meta_attn_bias_value: float = field(
+        default=0.0,
+        metadata={
+            "help": "Additive pre-softmax attention logit bias on completion -> teacher meta-sketch attention "
+            "when teacher_meta_field is set (e.g., 0.0, -0.5, -1.0)."
         },
     )
     opsd_loss_weight: float = field(
@@ -398,6 +412,11 @@ if __name__ == "__main__":
         if script_args.teacher_reference_attn_bias
         else ""
     )
+    meta_suffix = (
+        f"_meta{script_args.teacher_meta_attn_bias_value:g}"
+        if script_args.teacher_meta_field
+        else ""
+    )
     clip_mode_suffix = (
         f"_{script_args.jsd_clip_mode}"
         if script_args.jsd_token_clip > 0 and script_args.jsd_clip_mode != "pointwise"
@@ -408,7 +427,7 @@ if __name__ == "__main__":
         if script_args.jsd_token_clip_min is not None
         else ""
     )
-    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{clip_mode_suffix}{clip_min_suffix}"
+    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{meta_suffix}{clip_mode_suffix}{clip_min_suffix}"
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
         output_dir = Path(training_args.output_dir)
@@ -489,6 +508,10 @@ if __name__ == "__main__":
                 "reference_noise_on_prob": script_args.reference_noise_on_prob,
                 "teacher_reference_attn_bias": script_args.teacher_reference_attn_bias,
                 "teacher_reference_attn_bias_value": script_args.teacher_reference_attn_bias_value,
+                "teacher_meta_field": script_args.teacher_meta_field or None,
+                "teacher_meta_attn_bias_value": (
+                    script_args.teacher_meta_attn_bias_value if script_args.teacher_meta_field else None
+                ),
                 "corrector_mode": script_args.corrector_mode,
                 "draft_field": script_args.draft_field if script_args.corrector_mode else None,
                 "teacher_draft_field": script_args.teacher_draft_field or None,
@@ -604,6 +627,8 @@ if __name__ == "__main__":
         reference_noise_on_prob=script_args.reference_noise_on_prob,
         teacher_reference_attn_bias=script_args.teacher_reference_attn_bias,
         teacher_reference_attn_bias_value=script_args.teacher_reference_attn_bias_value,
+        teacher_meta_field=script_args.teacher_meta_field,
+        teacher_meta_attn_bias_value=script_args.teacher_meta_attn_bias_value,
     )
 
     if training_args.eval_strategy != "no":

@@ -36,14 +36,18 @@ class SelfDistillationDataCollator:
         draft_field="sft_draft",
         corrector_mode=False,
         teacher_draft_field="",
+        teacher_meta_field="",
         teacher_guidance_mode="exact",
         mask_teacher_reference=False,
+        mask_teacher_meta=False,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.mask_teacher_reference = mask_teacher_reference
-        if mask_teacher_reference and not tokenizer.is_fast:
-            raise ValueError("Teacher reference noise requires a fast tokenizer for offset mappings.")
+        self.teacher_meta_field = teacher_meta_field
+        self.mask_teacher_meta = bool(mask_teacher_meta and teacher_meta_field)
+        if (mask_teacher_reference or self.mask_teacher_meta) and not tokenizer.is_fast:
+            raise ValueError("Teacher reference/meta masking requires a fast tokenizer for offset mappings.")
         self.reason_first = reason_first
         self.student_thinking = student_thinking
         self.teacher_thinking = teacher_thinking
@@ -148,6 +152,7 @@ class SelfDistillationDataCollator:
         if self.corrector_mode:
             print(f"[DataCollator] Draft field: {self.draft_field}")
         print(f"[DataCollator] Teacher draft field: {self.teacher_draft_field or '<disabled>'}")
+        print(f"[DataCollator] Teacher meta field: {self.teacher_meta_field or '<disabled>'}")
         print(
             "[DataCollator] Supported schemas: "
             f"{self.problem_field}/{self.solution_field}, "
@@ -223,11 +228,30 @@ class SelfDistillationDataCollator:
             f"{self.teacher_draft_guidance_text}\n"
         )
 
-    def _build_prompts(self, feature, reference_marker=None):
+    def _get_teacher_meta_text(self, feature):
+        if not self.teacher_meta_field:
+            return ""
+        if self.teacher_meta_field not in feature:
+            available = ", ".join(sorted(feature.keys()))
+            raise KeyError(
+                f"teacher_meta_field='{self.teacher_meta_field}' was requested, "
+                f"but is missing from dataset example. Available fields: {available}"
+            )
+        return str(feature[self.teacher_meta_field] or "").strip()
+
+    def _build_prompts(self, feature, reference_marker=None, meta_marker=None):
         if self.problem_field in feature and self.solution_field in feature:
             problem = feature[self.problem_field]
             solution = feature[self.solution_field]
             teacher_reference = solution if reference_marker is None else reference_marker
+            meta_text = self._get_teacher_meta_text(feature)
+            meta_block = ""
+            if meta_text:
+                teacher_meta = meta_text if meta_marker is None else meta_marker
+                meta_block = (
+                    f"Here is a high-level formula sketch of the solution strategy:\n"
+                    f"=== Strategy Sketch Begin ===\n{teacher_meta}\n=== Strategy Sketch End ===\n\n"
+                )
 
             student_user_message = (
                 f"Problem: {problem}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}."
@@ -242,6 +266,7 @@ class SelfDistillationDataCollator:
 
             reasoning_user_message = (
                 f"Problem: {problem}\n\n"
+                f"{meta_block}"
                 f"Here is a correct reasoning to this problem:"
                 f"=== Reference Reasoning Start ===\n"
                 f"{teacher_reference}\n"
@@ -250,6 +275,7 @@ class SelfDistillationDataCollator:
             )
             teacher_user_message = (
                 f"Problem: {problem}\n\n"
+                f"{meta_block}"
                 f"Here is a reference solution to this problem:\n"
                 f"=== Reference Solution Begin ===\n{teacher_reference}\n=== Reference Solution End ===\n"
                 f"{self.math_transition_prompt}\n"
@@ -432,16 +458,19 @@ class SelfDistillationDataCollator:
         teacher_transition_texts = []
         reference_responses = []
         reference_spans = []
+        meta_spans = []
         reference_marker = "[OPSD_TEACHER_REFERENCE_SPAN]" if self.mask_teacher_reference else None
+        meta_marker = "[OPSD_TEACHER_META_SPAN]" if self.mask_teacher_meta else None
 
         for feature in features:
+            meta_text = self._get_teacher_meta_text(feature)
             (
                 student_prompt,
                 reasoning_user_message,
                 teacher_user_message,
                 transition_text,
                 reference_response,
-            ) = self._build_prompts(feature, reference_marker)
+            ) = self._build_prompts(feature, reference_marker, meta_marker)
             student_prompts.append(student_prompt)
             teacher_transition_texts.append(transition_text)
             reference_responses.append(reference_response)
@@ -469,6 +498,16 @@ class SelfDistillationDataCollator:
                 teacher_prompt = self._maybe_close_teacher_thinking(teacher_prompt)
                 active_teacher_prompts = teacher_prompts
                 active_teacher_prompt = teacher_prompt
+
+            if meta_marker is not None:
+                if meta_text:
+                    if active_teacher_prompt.count(meta_marker) != 1:
+                        raise ValueError("Expected exactly one teacher meta span in the rendered prompt.")
+                    m_prefix, _, m_suffix = active_teacher_prompt.partition(meta_marker)
+                    meta_spans.append((len(m_prefix), len(m_prefix) + len(meta_text)))
+                    active_teacher_prompt = m_prefix + meta_text + m_suffix
+                else:
+                    meta_spans.append((0, 0))
 
             if reference_marker is not None:
                 if active_teacher_prompt.count(reference_marker) != 1:
@@ -525,7 +564,7 @@ class SelfDistillationDataCollator:
                 padding="max_length",
                 truncation=True,
                 max_length=max_reasoning_prompt_len,
-                return_offsets_mapping=self.mask_teacher_reference,
+                return_offsets_mapping=(self.mask_teacher_reference or self.mask_teacher_meta),
                 return_tensors="pt",
             )
 
@@ -562,7 +601,7 @@ class SelfDistillationDataCollator:
                 padding="max_length",
                 truncation=True,
                 max_length=max_teacher_prompt_len,
-                return_offsets_mapping=self.mask_teacher_reference,
+                return_offsets_mapping=(self.mask_teacher_reference or self.mask_teacher_meta),
                 return_tensors="pt",
             )
 
@@ -575,16 +614,25 @@ class SelfDistillationDataCollator:
                 }
             )
 
-        if self.mask_teacher_reference:
+        if self.mask_teacher_reference or self.mask_teacher_meta:
             encoded = reasoning_encoded if self.reason_first else teacher_encoded
             token_starts, token_ends = encoded["offset_mapping"].unbind(dim=-1)
-            reference_starts, reference_ends = torch.tensor(reference_spans).unsqueeze(1).unbind(dim=-1)
-            result["teacher_reference_mask"] = (
-                (reference_starts < reference_ends)
-                & (token_starts < reference_ends)
-                & (token_ends > reference_starts)
-                & (token_starts < token_ends)
-                & encoded["attention_mask"].bool()
-            )
+            valid_tok = (token_starts < token_ends) & encoded["attention_mask"].bool()
+            if self.mask_teacher_reference:
+                reference_starts, reference_ends = torch.tensor(reference_spans).unsqueeze(1).unbind(dim=-1)
+                result["teacher_reference_mask"] = (
+                    (reference_starts < reference_ends)
+                    & (token_starts < reference_ends)
+                    & (token_ends > reference_starts)
+                    & valid_tok
+                )
+            if self.mask_teacher_meta:
+                meta_starts, meta_ends = torch.tensor(meta_spans).unsqueeze(1).unbind(dim=-1)
+                result["teacher_meta_mask"] = (
+                    (meta_starts < meta_ends)
+                    & (token_starts < meta_ends)
+                    & (token_ends > meta_starts)
+                    & valid_tok
+                )
 
         return result

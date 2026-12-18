@@ -314,6 +314,8 @@ class OPSDTrainer(SFTTrainer):
         reference_noise_on_prob: float = 1,
         teacher_reference_attn_bias: bool = False,
         teacher_reference_attn_bias_value: float = -1.0,
+        teacher_meta_field: str = "",
+        teacher_meta_attn_bias_value: float = 0.0,
     ):
         if not isfinite(teacher_reference_noise_std) or teacher_reference_noise_std < 0:
             raise ValueError("teacher_reference_noise_std must be finite and non-negative.")
@@ -321,6 +323,10 @@ class OPSDTrainer(SFTTrainer):
             raise ValueError("reference_noise_on_prob must be between 0 and 1 inclusive.")
         if not isfinite(teacher_reference_attn_bias_value):
             raise ValueError("teacher_reference_attn_bias_value must be finite.")
+        if not isfinite(teacher_meta_attn_bias_value):
+            raise ValueError("teacher_meta_attn_bias_value must be finite.")
+        if teacher_meta_attn_bias_value != 0.0 and not teacher_meta_field:
+            raise ValueError("teacher_meta_attn_bias_value requires teacher_meta_field to be set.")
         if jsd_clip_mode not in VALID_JSD_CLIP_MODES:
             raise ValueError(
                 f"Invalid jsd_clip_mode={jsd_clip_mode!r}. Expected one of {VALID_JSD_CLIP_MODES}."
@@ -338,6 +344,10 @@ class OPSDTrainer(SFTTrainer):
         )
         self.teacher_reference_attn_bias = (
             float(teacher_reference_attn_bias_value) if teacher_reference_attn_bias else 0.0
+        )
+        self.teacher_meta_field = teacher_meta_field
+        self.teacher_meta_attn_bias = (
+            float(teacher_meta_attn_bias_value) if teacher_meta_field else 0.0
         )
         if self.teacher_reference_noise_std and reason_first and getattr(args, "use_vllm", False):
             raise ValueError("Teacher reference noise with reason_first requires Transformers, not vLLM.")
@@ -384,10 +394,12 @@ class OPSDTrainer(SFTTrainer):
                 draft_field=draft_field,
                 corrector_mode=corrector_mode,
                 teacher_draft_field=teacher_draft_field,
+                teacher_meta_field=teacher_meta_field,
                 teacher_guidance_mode=teacher_guidance_mode,
                 mask_teacher_reference=(
                     self.teacher_reference_noise_std > 0 or self.teacher_reference_attn_bias != 0.0
                 ),
+                mask_teacher_meta=(self.teacher_meta_attn_bias != 0.0),
             )
 
         super().__init__(
@@ -458,11 +470,24 @@ class OPSDTrainer(SFTTrainer):
             print("Student will update with LoRA adapters")
             print(f"{'='*80}\n")
 
-        if self.teacher_reference_attn_bias != 0.0:
+        if self.teacher_reference_attn_bias != 0.0 or self.teacher_meta_attn_bias != 0.0:
             print(f"\n{'='*80}")
-            print("TEACHER REFERENCE ATTENTION BIAS ENABLED")
-            print(f"Uniform pre-softmax bias on completion -> reference attention: {self.teacher_reference_attn_bias:g}")
+            print("TEACHER ATTENTION BIAS ENABLED")
+            if self.teacher_reference_attn_bias != 0.0:
+                print(
+                    f"Uniform pre-softmax bias on completion -> reference attention: "
+                    f"{self.teacher_reference_attn_bias:g}"
+                )
+            if self.teacher_meta_field:
+                print(
+                    f"Teacher meta field: {self.teacher_meta_field} "
+                    f"(completion -> meta attention bias: {self.teacher_meta_attn_bias:g})"
+                )
             print("Teacher forward will temporarily switch to SDPA with a 4D additive bias mask")
+            print(f"{'='*80}\n")
+        elif self.teacher_meta_field:
+            print(f"\n{'='*80}")
+            print(f"TEACHER META SKETCH ENABLED (field={self.teacher_meta_field}, bias=0)")
             print(f"{'='*80}\n")
 
         if self.jsd_token_clip is not None and self.jsd_clip_mode != "pointwise":
@@ -640,6 +665,8 @@ class OPSDTrainer(SFTTrainer):
             self.input_field,
             self.output_field,
         ]
+        if self.teacher_meta_field:
+            required_columns.append(self.teacher_meta_field)
         if self._signature_columns is None:
             self._signature_columns = required_columns
         else:
@@ -1046,7 +1073,7 @@ class OPSDTrainer(SFTTrainer):
 
         teacher_attention_mask = inputs["teacher_attention_mask"]
         teacher_4d_attention_mask = None
-        if self.teacher_reference_attn_bias != 0.0:
+        if self.teacher_reference_attn_bias != 0.0 or self.teacher_meta_attn_bias != 0.0:
             unwrapped_teacher = self.accelerator.unwrap_model(model)
             mask_dtype = unwrapped_teacher.get_input_embeddings().weight.dtype
             teacher_4d_attention_mask = self._build_teacher_reference_biased_attention_mask(
@@ -1054,6 +1081,7 @@ class OPSDTrainer(SFTTrainer):
                 inputs.get("teacher_reference_mask"),
                 teacher_prompt_len,
                 mask_dtype,
+                meta_mask=inputs.get("teacher_meta_mask"),
             )
             teacher_attention_mask = teacher_4d_attention_mask
 
@@ -1217,8 +1245,8 @@ class OPSDTrainer(SFTTrainer):
 
     @contextmanager
     def _teacher_sdpa_attention(self, model):
-        """Temporarily switch model attention to SDPA so a 4D additive reference bias mask can be used."""
-        if self.teacher_reference_attn_bias == 0.0:
+        """Temporarily switch model attention to SDPA so a 4D additive reference/meta bias mask can be used."""
+        if self.teacher_reference_attn_bias == 0.0 and self.teacher_meta_attn_bias == 0.0:
             yield
             return
 
@@ -1254,20 +1282,30 @@ class OPSDTrainer(SFTTrainer):
         reference_mask: torch.Tensor | None,
         teacher_prompt_len: int,
         dtype: torch.dtype,
+        meta_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Build a [B, 1, T, T] additive attention mask matching causal + padding masks,
-        plus a uniform bias on (query in completion scoring slice, key in teacher_reference_mask).
+        plus optional uniform biases on (completion queries -> teacher_reference_mask keys)
+        and (completion queries -> teacher_meta_mask keys).
         """
-        if reference_mask is None:
-            raise ValueError("Teacher reference attention bias requires teacher_reference_mask from the collator.")
-
         batch_size, seq_len = attention_mask.shape
-        if reference_mask.shape[0] != batch_size or reference_mask.shape[1] > seq_len:
-            raise ValueError(
-                f"teacher_reference_mask shape {tuple(reference_mask.shape)} is incompatible with "
-                f"teacher_attention_mask shape {tuple(attention_mask.shape)}."
-            )
+        if self.teacher_reference_attn_bias != 0.0:
+            if reference_mask is None:
+                raise ValueError("Teacher reference attention bias requires teacher_reference_mask from the collator.")
+            if reference_mask.shape[0] != batch_size or reference_mask.shape[1] > seq_len:
+                raise ValueError(
+                    f"teacher_reference_mask shape {tuple(reference_mask.shape)} is incompatible with "
+                    f"teacher_attention_mask shape {tuple(attention_mask.shape)}."
+                )
+        if self.teacher_meta_attn_bias != 0.0:
+            if meta_mask is None:
+                raise ValueError("Teacher meta attention bias requires teacher_meta_mask from the collator.")
+            if meta_mask.shape[0] != batch_size or meta_mask.shape[1] > seq_len:
+                raise ValueError(
+                    f"teacher_meta_mask shape {tuple(meta_mask.shape)} is incompatible with "
+                    f"teacher_attention_mask shape {tuple(attention_mask.shape)}."
+                )
 
         device = attention_mask.device
         min_val = torch.finfo(dtype).min
@@ -1288,11 +1326,18 @@ class OPSDTrainer(SFTTrainer):
         q_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
         q_mask[q_start:] = True
 
-        k_ref = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
-        k_ref[:, : reference_mask.shape[1]] = reference_mask.to(device=device, dtype=torch.bool)
+        if self.teacher_reference_attn_bias != 0.0:
+            k_ref = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
+            k_ref[:, : reference_mask.shape[1]] = reference_mask.to(device=device, dtype=torch.bool)
+            pair_mask = q_mask[None, None, :, None] & k_ref[:, None, None, :] & allowed
+            mask_4d = mask_4d + pair_mask.to(dtype) * self.teacher_reference_attn_bias
 
-        pair_mask = q_mask[None, None, :, None] & k_ref[:, None, None, :] & allowed
-        mask_4d = mask_4d + pair_mask.to(dtype) * self.teacher_reference_attn_bias
+        if self.teacher_meta_attn_bias != 0.0:
+            k_meta = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
+            k_meta[:, : meta_mask.shape[1]] = meta_mask.to(device=device, dtype=torch.bool)
+            meta_pair_mask = q_mask[None, None, :, None] & k_meta[:, None, None, :] & allowed
+            mask_4d = mask_4d + meta_pair_mask.to(dtype) * self.teacher_meta_attn_bias
+
         return mask_4d
 
     def generate_teacher_reasoning(

@@ -137,9 +137,9 @@ class SelfDistillationDataCollator:
             "comparison point for style and common failure modes.\n"
         )
 
-        # Set padding side explicitly for consistency
+        # Left-pad prompts so [PAD][prompt][completion][PAD] has no pad gap before completion tokens
         print(f"[DataCollator] Original padding_side: {self.tokenizer.padding_side}")
-        self.tokenizer.padding_side = "right"
+        self.tokenizer.padding_side = "left"
         print(f"[DataCollator] Set padding_side to: {self.tokenizer.padding_side}")
         print(f"[DataCollator] Reason first mode: {self.reason_first}")
         print(

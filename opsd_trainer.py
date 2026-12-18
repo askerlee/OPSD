@@ -1580,11 +1580,13 @@ class OPSDTrainer(SFTTrainer):
             prompts_text_for_vllm,
             return_tensors="pt",
             padding="longest",
+            padding_side="left",
             truncation=True if prompt_max_length else False,
             max_length=prompt_max_length,
             add_special_tokens=False,
         ).to(device)
         prompt_ids = prompt_tokenized.input_ids
+        prompt_attention_mask = prompt_tokenized.attention_mask
 
         completion_ids_tensors = [torch.tensor(ids, device=device) for ids in completion_ids]
         # Manually pad/truncate completions to max_completion_length length before using pad function
@@ -1620,12 +1622,14 @@ class OPSDTrainer(SFTTrainer):
 
         new_input_ids = torch.cat([prompt_ids, padded_completion_ids], dim=1)
 
-        new_attention_mask = torch.ones_like(new_input_ids, device=device)
+        completion_attention_mask = torch.ones_like(padded_completion_ids, device=device)
+        if pad_token_id is not None:
+            completion_attention_mask[padded_completion_ids == pad_token_id] = 0
+        new_attention_mask = torch.cat([prompt_attention_mask, completion_attention_mask], dim=1)
         new_labels = new_input_ids.clone()
-
+        new_labels[:, : prompt_ids.shape[1]] = -100
         if pad_token_id is not None:
             new_labels[new_labels == pad_token_id] = -100
-            new_attention_mask[new_input_ids == pad_token_id] = 0
 
         # Extract completion texts from the generated completion IDs
         completion_texts = []
@@ -1996,20 +2000,25 @@ class OPSDTrainer(SFTTrainer):
         teacher_prompts = inputs["teacher_prompts"]
         teacher_full_ids = torch.cat([teacher_prompts, generation_ids], dim=1)
 
-        # Create attention mask for teacher
-        teacher_attention_mask = torch.ones_like(teacher_full_ids)
+        # Create attention mask for teacher (left-padded prompt + right-padded completion)
+        teacher_completion_attention_mask = torch.ones_like(generation_ids)
         if self.processing_class.pad_token_id is not None:
-            teacher_attention_mask[teacher_full_ids == self.processing_class.pad_token_id] = 0
+            teacher_completion_attention_mask[generation_ids == self.processing_class.pad_token_id] = 0
+        if "teacher_prompt_attention_mask" in inputs:
+            teacher_attention_mask = torch.cat(
+                [inputs["teacher_prompt_attention_mask"], teacher_completion_attention_mask], dim=1
+            )
+        else:
+            teacher_attention_mask = torch.ones_like(teacher_full_ids)
+            if self.processing_class.pad_token_id is not None:
+                teacher_attention_mask[teacher_full_ids == self.processing_class.pad_token_id] = 0
 
         inputs["teacher_input_ids"] = teacher_full_ids
         inputs["teacher_attention_mask"] = teacher_attention_mask
 
-        # Create labels for generation tokens
-        # Mask prompt tokens (use per-example lengths for accurate masking)
+        # Create labels for generation tokens: mask the entire left-padded prompt slice
         labels = generated_ids.clone()
-        for i in range(labels.shape[0]):
-            actual_prompt_len = inputs["student_prompt_lengths_per_example"][i].item()
-            labels[i, :actual_prompt_len] = -100  # Mask actual prompt
+        labels[:, :student_prompt_len] = -100
 
         pad_token_id = self.processing_class.pad_token_id
         eos_token_id = self.processing_class.eos_token_id

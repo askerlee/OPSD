@@ -7,3 +7,4 @@ outputs/
 eval_results/
 wandb/
 /output
+data/*.jsonl

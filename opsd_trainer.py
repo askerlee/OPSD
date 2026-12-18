@@ -291,6 +291,7 @@ class OPSDTrainer(SFTTrainer):
         reason_first: bool = False,
         top_k_loss: int | None = None,
         jsd_token_clip: float | None = None,
+        jsd_token_clip_min: float | None = None,
         jsd_clip_mode: str = "pointwise",
         use_ema_teacher: bool = False,
         ema_decay: float = 0.999,
@@ -326,6 +327,11 @@ class OPSDTrainer(SFTTrainer):
             )
         if jsd_token_clip is not None and (not isfinite(jsd_token_clip) or jsd_token_clip <= 0):
             raise ValueError("jsd_token_clip must be finite and positive when specified.")
+        if jsd_token_clip_min is not None:
+            if not isfinite(jsd_token_clip_min) or jsd_token_clip_min > 0:
+                raise ValueError("jsd_token_clip_min must be finite and <= 0 (e.g., -0.1 or -0.2).")
+            if jsd_clip_mode != "pointwise":
+                raise ValueError("jsd_token_clip_min is only supported when jsd_clip_mode='pointwise'.")
         self.reference_noise_on_prob = reference_noise_on_prob
         self.teacher_reference_noise_std = (
             teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
@@ -411,6 +417,7 @@ class OPSDTrainer(SFTTrainer):
         self.reason_first = reason_first
         self.top_k_loss = top_k_loss
         self.jsd_token_clip = jsd_token_clip
+        self.jsd_token_clip_min = jsd_token_clip_min
         self.jsd_clip_mode = jsd_clip_mode
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
@@ -462,6 +469,11 @@ class OPSDTrainer(SFTTrainer):
             print(f"\n{'='*80}")
             print("NON-NEGATIVE PER-VOCAB BREGMAN JSD CLIPPING ENABLED")
             print(f"Mode: {self.jsd_clip_mode}, clip threshold: {self.jsd_token_clip:g}")
+            print(f"{'='*80}\n")
+        elif self.jsd_token_clip_min is not None:
+            print(f"\n{'='*80}")
+            print("TWO-SIDED SIGNED POINTWISE JSD CLIPPING ENABLED")
+            print(f"Clamp range: min={self.jsd_token_clip_min:g}, max={self.jsd_token_clip}")
             print(f"{'='*80}\n")
 
         print(f"\n{'='*80}")
@@ -646,6 +658,7 @@ class OPSDTrainer(SFTTrainer):
         logits_are_probs=False,
         top_k=None,
         token_clip=None,
+        token_clip_min=None,
         clip_mode="pointwise",
     ):
         """
@@ -810,9 +823,9 @@ class OPSDTrainer(SFTTrainer):
             # Compute the Generalized Jensen-Shannon Divergence
             jsd = beta * kl_teacher + (1 - beta) * kl_student
 
-        # Per-token clipping: cap each token's divergence value
-        if token_clip is not None:
-            jsd = jsd.clamp(max=token_clip)
+        # Per-token clipping: cap each token's divergence value (optionally two-sided with token_clip_min)
+        if token_clip is not None or token_clip_min is not None:
+            jsd = jsd.clamp(min=token_clip_min, max=token_clip)
 
         # Masking
         if labels is not None:
@@ -1114,6 +1127,7 @@ class OPSDTrainer(SFTTrainer):
                 temperature=self.temperature,  # Let the function handle temperature
                 top_k=self.top_k_loss,
                 token_clip=self.jsd_token_clip,
+                token_clip_min=self.jsd_token_clip_min,
                 clip_mode=self.jsd_clip_mode,
             )
             del student_logits_for_loss, teacher_logits_for_loss

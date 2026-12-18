@@ -119,6 +119,13 @@ class CustomScriptArguments(ScriptArguments):
             "Bregman modes ('bregman_log1p', 'bregman_clamp'). Set to 0 for no clipping."
         },
     )
+    jsd_token_clip_min: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Optional lower bound (<= 0, e.g. -0.1 or -0.2) for two-sided signed pointwise JSD clipping "
+            "jsd.clamp(min=jsd_token_clip_min, max=jsd_token_clip). Only used when jsd_clip_mode='pointwise'."
+        },
+    )
     jsd_clip_mode: str = field(
         default="pointwise",
         metadata={
@@ -255,7 +262,7 @@ class CustomScriptArguments(ScriptArguments):
         },
     )
     teacher_reference_attn_bias_value: float = field(
-        default=-1.0,
+        default=-2.0,
         metadata={
             "help": "Additive pre-softmax attention logit bias on completion -> teacher reference attention "
             "when teacher_reference_attn_bias is enabled (e.g., -1.0)."
@@ -396,7 +403,12 @@ if __name__ == "__main__":
         if script_args.jsd_token_clip > 0 and script_args.jsd_clip_mode != "pointwise"
         else ""
     )
-    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{clip_mode_suffix}"
+    clip_min_suffix = (
+        f"_clipmin{script_args.jsd_token_clip_min:g}"
+        if script_args.jsd_token_clip_min is not None
+        else ""
+    )
+    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{clip_mode_suffix}{clip_min_suffix}"
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
         output_dir = Path(training_args.output_dir)
@@ -465,6 +477,7 @@ if __name__ == "__main__":
                 "fixed_teacher": script_args.fixed_teacher,
                 "top_k_loss": script_args.top_k_loss if script_args.top_k_loss > 0 else None,
                 "jsd_token_clip": script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
+                "jsd_token_clip_min": script_args.jsd_token_clip_min,
                 "jsd_clip_mode": script_args.jsd_clip_mode,
                 "use_ema_teacher": script_args.use_ema_teacher,
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
@@ -568,6 +581,7 @@ if __name__ == "__main__":
         reason_first=script_args.reason_first,
         top_k_loss=script_args.top_k_loss if script_args.top_k_loss > 0 else None,
         jsd_token_clip=script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
+        jsd_token_clip_min=script_args.jsd_token_clip_min,
         jsd_clip_mode=script_args.jsd_clip_mode,
         use_ema_teacher=script_args.use_ema_teacher,
         ema_decay=script_args.ema_decay,

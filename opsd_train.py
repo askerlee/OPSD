@@ -2,6 +2,7 @@ import argparse
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from vllm_gpu_uuid import enable_vllm_gpu_uuid_support
 
@@ -111,11 +112,11 @@ class CustomScriptArguments(ScriptArguments):
             "Set to 0 (default) to use the full vocabulary."
         },
     )
-    jsd_token_clip: float = field(
-        default=1.0,
+    jsd_token_clip: Optional[float] = field(
+        default=None,
         metadata={
-            "help": "Clip the JSD loss for each token to a maximum value. This can improve stability by preventing "
-            "extremely high-loss stylistic tokens from dominating the training signal. Set to 0 for no clipping."
+            "help": "Clip/damp the JSD loss to this threshold. Defaults to 0.05 for 'pointwise' mode and 1.0 for "
+            "Bregman modes ('bregman_log1p', 'bregman_clamp'). Set to 0 for no clipping."
         },
     )
     jsd_clip_mode: str = field(
@@ -271,6 +272,12 @@ class CustomScriptArguments(ScriptArguments):
             "This directly trains output tokens plus EOS and helps anchor short-answer format."
         },
     )
+
+    def __post_init__(self):
+        if hasattr(super(), "__post_init__"):
+            super().__post_init__()
+        if self.jsd_token_clip is None:
+            self.jsd_token_clip = 0.05 if self.jsd_clip_mode == "pointwise" else 1.0
 
 
 def load_model_for_training(model_args, model_kwargs, model_loader: str = "auto"):

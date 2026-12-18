@@ -14,6 +14,7 @@
 
 import os
 import random
+import re
 import textwrap
 import warnings
 from collections import defaultdict, deque
@@ -84,6 +85,49 @@ if is_rich_available():
 
 
 VALID_JSD_CLIP_MODES = ("pointwise", "bregman_log1p", "bregman_clamp")
+
+_REASONING_WAIT_RE = re.compile(r"\bwait\b", re.IGNORECASE)
+_REASONING_ALT_RE = re.compile(r"\balternatively\b", re.IGNORECASE)
+_REASONING_BACKTRACK_RE = re.compile(
+    r"\b(?:wait|alternatively|however|actually|hmm|hold on|let me check|double check)\b",
+    re.IGNORECASE,
+)
+
+
+def _compute_reasoning_cue_metrics(completions: list[str]) -> dict[str, float]:
+    """Compute rollout-level reconsideration/backtracking frequencies for W&B monitoring."""
+    if not completions:
+        return {}
+    n = float(len(completions))
+    wait_sum = alt_sum = bt_sum = 0.0
+    wait_rate_sum = alt_rate_sum = bt_rate_sum = 0.0
+    char_sum = boxed_sum = 0.0
+    for comp in completions:
+        text = comp.replace("<|endoftext|>", "").replace("<|im_end|>", "").strip()
+        char_len = len(text)
+        kchars = max(char_len / 1000.0, 1e-3)
+        wc = len(_REASONING_WAIT_RE.findall(text))
+        ac = len(_REASONING_ALT_RE.findall(text))
+        bc = len(_REASONING_BACKTRACK_RE.findall(text))
+        wait_sum += wc
+        alt_sum += ac
+        bt_sum += bc
+        wait_rate_sum += wc / kchars
+        alt_rate_sum += ac / kchars
+        bt_rate_sum += bc / kchars
+        char_sum += char_len
+        if "\\boxed{" in text:
+            boxed_sum += 1.0
+    return {
+        "reasoning/wait_per_gen": wait_sum / n,
+        "reasoning/alternatively_per_gen": alt_sum / n,
+        "reasoning/backtrack_per_gen": bt_sum / n,
+        "reasoning/wait_per_1k_chars": wait_rate_sum / n,
+        "reasoning/alternatively_per_1k_chars": alt_rate_sum / n,
+        "reasoning/backtrack_per_1k_chars": bt_rate_sum / n,
+        "reasoning/mean_chars": char_sum / n,
+        "reasoning/boxed_rate": boxed_sum / n,
+    }
 
 
 class _ChunkedBregmanJSDLoss(torch.autograd.Function):
@@ -1927,8 +1971,12 @@ class OPSDTrainer(SFTTrainer):
         inputs["labels"] = labels
 
         # Log prompt and completion texts
+        gathered_completions = gather_object(completion_texts)
         self._textual_logs["prompt"].extend(gather_object(prompt_texts))
-        self._textual_logs["completion"].extend(gather_object(completion_texts))
+        self._textual_logs["completion"].extend(gathered_completions)
+
+        for key, value in _compute_reasoning_cue_metrics(gathered_completions).items():
+            self._metrics["train"][key].append(value)
 
         # Collect generation outputs for saving
         for prompt, completion in zip(prompt_texts, completion_texts):

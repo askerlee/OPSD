@@ -1,20 +1,29 @@
-accelerate launch \
+#!/bin/bash
+set -e
+
+eval_handoff=
+if [[ "${OPSD_AUTO_EVAL:-1}" == "1" ]]; then
+    eval_handoff=$(mktemp)
+    trap 'rm -f -- "$eval_handoff"' EXIT
+fi
+
+OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --config_file accelerate.yaml \
-    --num_processes 8 \
-    --gradient_accumulation_steps 2 \
-    --main_process_port 12949 \
+    --num_processes 2 \
+    --gradient_accumulation_steps 8 \
+    --main_process_port "${MAIN_PROCESS_PORT:-12949}" \
     opsd_train.py \
-    --model_name_or_path /data0/shared/Qwen3-8B \
+    --model_name_or_path Qwen/Qwen3-8B \
     --learning_rate 5e-6 \
     --max_grad_norm 0.1 \
     --per_device_train_batch_size 2 \
     --gradient_checkpointing \
-    --gradient_accumulation_steps 2 \
-    --output_dir  /data0/siyanz/opsd/ \
+    --gradient_accumulation_steps 8 \
+    --output_dir "${OPSD_OUTPUT_DIR:-output/}" \
     --run_config qwen38b_gen1024_forkl \
-    --num_train_epochs 30 \
+    --max_steps "${OPSD_MAX_STEPS:-300}" \
     --max_completion_length 1024 \
-    --save_steps 25 \
+    --save_steps 50 \
     --logging_steps 2 \
     --attn_implementation flash_attention_2 \
     --torch_dtype bfloat16 \
@@ -22,7 +31,7 @@ accelerate launch \
     --beta 0 \
     --use_vllm \
     --vllm_mode colocate \
-    --vllm_gpu_memory_utilization 0.6 \
+    --vllm_gpu_memory_utilization "${OPSD_VLLM_GPU_MEMORY_UTILIZATION:-0.40}" \
     --vllm_tensor_parallel_size 1 \
     --use_peft \
     --lora_r 64 \
@@ -33,5 +42,19 @@ accelerate launch \
     --top_k 20 \
     --lmbda 1 \
     --fixed_teacher \
-    --jsd_token_clip 0.06 \
-    --wandb_project OPSD
+    --wandb_project OPSD \
+    "$@"
+
+if [[ -n "$eval_handoff" ]]; then
+    mapfile -t eval_info < "$eval_handoff"
+    if (( ${#eval_info[@]} != 6 )); then
+        printf 'Training did not report a final checkpoint for evaluation.\n' >&2
+        exit 1
+    fi
+
+    SKIP_BASELINE=1 EXP_DIR="${eval_info[0]}" BASE_MODEL="${BASE_MODEL:-${eval_info[2]}}" \
+        OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
+        OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
+        bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" \
+        --resume-training --dataset aime24 --dataset aime25 "${eval_info[1]}"
+fi

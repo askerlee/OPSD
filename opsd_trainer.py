@@ -84,7 +84,7 @@ if is_rich_available():
     from rich.text import Text
 
 
-VALID_JSD_CLIP_MODES = ("pointwise", "bregman_log1p", "bregman_clamp")
+VALID_JSD_CLIP_MODES = ("pointwise", "pointwise_log1p", "bregman_log1p", "bregman_clamp")
 
 _REASONING_WAIT_RE = re.compile(r"\bwait\b", re.IGNORECASE)
 _REASONING_ALT_RE = re.compile(r"\balternatively\b", re.IGNORECASE)
@@ -336,8 +336,10 @@ class OPSDTrainer(SFTTrainer):
         if jsd_token_clip_min is not None:
             if not isfinite(jsd_token_clip_min) or jsd_token_clip_min > 0:
                 raise ValueError("jsd_token_clip_min must be finite and <= 0 (e.g., -0.1 or -0.2).")
-            if jsd_clip_mode != "pointwise":
-                raise ValueError("jsd_token_clip_min is only supported when jsd_clip_mode='pointwise'.")
+            if jsd_clip_mode not in ("pointwise", "pointwise_log1p"):
+                raise ValueError(
+                    "jsd_token_clip_min is only supported when jsd_clip_mode is 'pointwise' or 'pointwise_log1p'."
+                )
         self.reference_noise_on_prob = reference_noise_on_prob
         self.teacher_reference_noise_std = (
             teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
@@ -490,10 +492,17 @@ class OPSDTrainer(SFTTrainer):
             print(f"TEACHER META SKETCH ENABLED (field={self.teacher_meta_field}, bias=0)")
             print(f"{'='*80}\n")
 
-        if self.jsd_token_clip is not None and self.jsd_clip_mode != "pointwise":
+        if self.jsd_token_clip is not None and self.jsd_clip_mode in ("bregman_log1p", "bregman_clamp"):
             print(f"\n{'='*80}")
             print("NON-NEGATIVE PER-VOCAB BREGMAN JSD CLIPPING ENABLED")
             print(f"Mode: {self.jsd_clip_mode}, clip threshold: {self.jsd_token_clip:g}")
+            print(f"{'='*80}\n")
+        elif self.jsd_clip_mode == "pointwise_log1p" and (
+            self.jsd_token_clip is not None or self.jsd_token_clip_min is not None
+        ):
+            print(f"\n{'='*80}")
+            print("SMOOTH POINTWISE LOG1P JSD DISCOUNTING ENABLED")
+            print(f"Thresholds: min={self.jsd_token_clip_min}, max={self.jsd_token_clip}")
             print(f"{'='*80}\n")
         elif self.jsd_token_clip_min is not None:
             print(f"\n{'='*80}")
@@ -723,7 +732,7 @@ class OPSDTrainer(SFTTrainer):
         if clip_mode not in VALID_JSD_CLIP_MODES:
             raise ValueError(f"Invalid clip_mode={clip_mode!r}. Expected one of {VALID_JSD_CLIP_MODES}.")
 
-        if token_clip is not None and clip_mode != "pointwise":
+        if token_clip is not None and clip_mode in ("bregman_log1p", "bregman_clamp"):
             if not isfinite(token_clip) or token_clip <= 0:
                 raise ValueError("token_clip must be finite and positive for Bregman clipping modes.")
             beta_f = float(beta)
@@ -850,9 +859,22 @@ class OPSDTrainer(SFTTrainer):
             # Compute the Generalized Jensen-Shannon Divergence
             jsd = beta * kl_teacher + (1 - beta) * kl_student
 
-        # Per-token clipping: cap each token's divergence value (optionally two-sided with token_clip_min)
+        # Per-token clipping/discounting: cap or smoothly compress each vocab entry's divergence value
         if token_clip is not None or token_clip_min is not None:
-            jsd = jsd.clamp(min=token_clip_min, max=token_clip)
+            if clip_mode == "pointwise_log1p":
+                if token_clip is not None:
+                    excess_pos = (jsd - token_clip).clamp_min(0.0)
+                    jsd = jsd - excess_pos + token_clip * torch.log1p(excess_pos / token_clip)
+                if token_clip_min is not None:
+                    neg_scale = (
+                        abs(token_clip_min)
+                        if token_clip_min < 0
+                        else (token_clip if token_clip is not None else 0.05)
+                    )
+                    excess_neg = (token_clip_min - jsd).clamp_min(0.0)
+                    jsd = jsd + excess_neg - neg_scale * torch.log1p(excess_neg / neg_scale)
+            else:
+                jsd = jsd.clamp(min=token_clip_min, max=token_clip)
 
         # Masking
         if labels is not None:

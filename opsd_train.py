@@ -115,22 +115,23 @@ class CustomScriptArguments(ScriptArguments):
     jsd_token_clip: Optional[float] = field(
         default=None,
         metadata={
-            "help": "Clip/damp the JSD loss to this threshold. Defaults to 0.05 for 'pointwise' mode and 1.0 for "
-            "Bregman modes ('bregman_log1p', 'bregman_clamp'). Set to 0 for no clipping."
+            "help": "Clip/damp the JSD loss to this threshold. Defaults to 0.05 for 'pointwise' and 'pointwise_log1p' "
+            "modes and 1.0 for Bregman modes ('bregman_log1p', 'bregman_clamp'). Set to 0 for no clipping."
         },
     )
     jsd_token_clip_min: Optional[float] = field(
         default=None,
         metadata={
-            "help": "Optional lower bound (<= 0, e.g. -0.1 or -0.2) for two-sided signed pointwise JSD clipping "
-            "jsd.clamp(min=jsd_token_clip_min, max=jsd_token_clip). Only used when jsd_clip_mode='pointwise'."
+            "help": "Optional lower bound (<= 0, e.g. -0.1 or -0.05) for two-sided signed pointwise JSD clipping/discounting. "
+            "Supported when jsd_clip_mode is 'pointwise' or 'pointwise_log1p'."
         },
     )
     jsd_clip_mode: str = field(
         default="pointwise",
         metadata={
             "help": "How jsd_token_clip is applied when > 0. "
-            "'pointwise' (default) keeps upstream signed per-vocab clamping jsd.clamp(max=clip). "
+            "'pointwise' (default) keeps upstream signed per-vocab hard clamp jsd.clamp(min=clip_min, max=clip). "
+            "'pointwise_log1p' applies C1-smooth log1p discounting above clip and below clip_min so clipped entries still backprop. "
             "'bregman_log1p' applies smooth non-negative per-vocab Bregman damping clip * log1p(b / clip) before summing. "
             "'bregman_clamp' applies hard non-negative per-vocab Bregman clamping b.clamp(max=clip) before summing."
         },
@@ -298,7 +299,7 @@ class CustomScriptArguments(ScriptArguments):
         if hasattr(super(), "__post_init__"):
             super().__post_init__()
         if self.jsd_token_clip is None:
-            self.jsd_token_clip = 0.05 if self.jsd_clip_mode == "pointwise" else 1.0
+            self.jsd_token_clip = 0.05 if self.jsd_clip_mode in ("pointwise", "pointwise_log1p") else 1.0
 
 
 def load_model_for_training(model_args, model_kwargs, model_loader: str = "auto"):

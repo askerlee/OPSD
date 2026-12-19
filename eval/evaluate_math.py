@@ -629,9 +629,11 @@ def evaluation_tracking(args):
     entity = os.environ.get("OPSD_EVAL_WANDB_ENTITY") or None
     if args.standalone:
         checkpoint = Path(args.checkpoint_dir) if args.checkpoint_dir else None
-        if experiment_dir:
+        if checkpoint is None:
+            experiment_name = Path(args.base_model).name
+        elif experiment_dir:
             experiment_name = Path(experiment_dir).name
-        elif checkpoint and checkpoint.parent.name:
+        elif checkpoint.parent.name:
             experiment_name = checkpoint.parent.name
         else:
             experiment_name = Path(args.base_model).name

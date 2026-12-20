@@ -61,6 +61,16 @@ class OPSDArgumentParser(TrlParser):
                 default=False,
                 help=dataclass_field.metadata["help"],
             )
+        elif dataclass_field.name == "teacher_entropy_gate":
+            parser.add_argument(
+                "--teacher_entropy_gate",
+                "--teacher-entropy-gate",
+                type=str2bool,
+                nargs="?",
+                const=True,
+                default=False,
+                help=dataclass_field.metadata["help"],
+            )
         else:
             TrlParser._parse_dataclass_field(parser, dataclass_field)
 
@@ -283,6 +293,13 @@ class CustomScriptArguments(ScriptArguments):
             "when teacher_meta_field is set (e.g., 0.0, -0.5, -1.0)."
         },
     )
+    teacher_entropy_gate: bool = field(
+        default=False,
+        metadata={
+            "help": "If True, only apply OPSD distillation loss on token positions where teacher entropy exceeds "
+            "student entropy (H(p_T) > H(p_S)), filtering out privileged copy/collapse positions."
+        },
+    )
     opsd_loss_weight: float = field(
         default=1.0,
         metadata={"help": "Weight for the on-policy OPSD distillation loss."},
@@ -428,7 +445,8 @@ if __name__ == "__main__":
         if script_args.jsd_token_clip_min is not None
         else ""
     )
-    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{meta_suffix}{clip_mode_suffix}{clip_min_suffix}"
+    ent_gate_suffix = "_entgate" if script_args.teacher_entropy_gate else ""
+    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}"
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
         output_dir = Path(training_args.output_dir)
@@ -499,6 +517,7 @@ if __name__ == "__main__":
                 "jsd_token_clip": script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
                 "jsd_token_clip_min": script_args.jsd_token_clip_min,
                 "jsd_clip_mode": script_args.jsd_clip_mode,
+                "teacher_entropy_gate": script_args.teacher_entropy_gate,
                 "use_ema_teacher": script_args.use_ema_teacher,
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
                 "opsd_loss_weight": script_args.opsd_loss_weight,
@@ -607,6 +626,7 @@ if __name__ == "__main__":
         jsd_token_clip=script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
         jsd_token_clip_min=script_args.jsd_token_clip_min,
         jsd_clip_mode=script_args.jsd_clip_mode,
+        teacher_entropy_gate=script_args.teacher_entropy_gate,
         use_ema_teacher=script_args.use_ema_teacher,
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,

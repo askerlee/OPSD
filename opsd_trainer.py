@@ -232,6 +232,132 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
         return grad_student * scale, None, None, None, None, None, None, None, None, None
 
 
+class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
+    """Memory-efficient float32 chunked per-vocab signed pointwise JSD/KL loss (hard clamp or smooth log1p)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        student_logits: torch.Tensor,
+        teacher_logits: torch.Tensor,
+        beta: float,
+        temperature: float,
+        top_k: int | None,
+        token_clip: float | None,
+        token_clip_min: float | None,
+        clip_mode: str,
+        logits_are_probs: bool,
+        denom: float,
+        chunk_size: int = 512,
+    ) -> torch.Tensor:
+        num_tokens = student_logits.size(0)
+        needs_grad = student_logits.requires_grad
+        grad_student = torch.empty_like(student_logits) if needs_grad else None
+        total_loss = student_logits.new_zeros((), dtype=torch.float32)
+
+        for start in range(0, num_tokens, chunk_size):
+            end = min(start + chunk_size, num_tokens)
+            s_chunk = student_logits[start:end].float()
+            t_chunk = teacher_logits[start:end].float()
+            topk_idx = None
+
+            if logits_are_probs:
+                s_prob = s_chunk.clamp_min(1e-8)
+                t_prob = t_chunk.clamp_min(1e-8)
+                s_logp = s_prob.log()
+                t_logp = t_prob.log()
+            else:
+                s_scaled = s_chunk / temperature
+                t_scaled = t_chunk / temperature
+                if top_k is not None and top_k > 0:
+                    _, topk_idx = torch.topk(t_scaled, k=top_k, dim=-1)
+                    s_scaled = torch.gather(s_scaled, dim=-1, index=topk_idx)
+                    t_scaled = torch.gather(t_scaled, dim=-1, index=topk_idx)
+                s_logp = F.log_softmax(s_scaled, dim=-1)
+                t_logp = F.log_softmax(t_scaled, dim=-1)
+                s_prob = s_logp.exp()
+                t_prob = t_logp.exp()
+
+            if beta == 0.0:
+                ell = torch.where(t_prob > 0, t_prob * (t_logp - s_logp), torch.zeros_like(t_prob))
+                dell_dlogps = -t_prob
+            elif beta == 1.0:
+                ell = torch.where(s_prob > 0, s_prob * (s_logp - t_logp), torch.zeros_like(s_prob))
+                dell_dlogps = ell + s_prob
+            else:
+                m_logp = torch.logsumexp(
+                    torch.stack([s_logp + log1p(-beta), t_logp + log(beta)]),
+                    dim=0,
+                )
+                t_term = torch.where(t_prob > 0, t_prob * (t_logp - m_logp), torch.zeros_like(t_prob))
+                s_term = torch.where(s_prob > 0, s_prob * (s_logp - m_logp), torch.zeros_like(s_prob))
+                ell = beta * t_term + (1.0 - beta) * s_term
+                dell_dlogps = (1.0 - beta) * s_term
+
+            if token_clip is None and token_clip_min is None:
+                damped = ell
+                weight = None
+            elif clip_mode == "pointwise_log1p":
+                damped = ell
+                weight = torch.ones_like(ell) if needs_grad else None
+                if token_clip is not None:
+                    excess_pos = (ell - token_clip).clamp_min(0.0)
+                    damped = damped - excess_pos + token_clip * torch.log1p(excess_pos / token_clip)
+                    if needs_grad:
+                        weight = torch.where(ell > token_clip, 1.0 / (1.0 + excess_pos / token_clip), weight)
+                if token_clip_min is not None:
+                    neg_scale = (
+                        abs(token_clip_min)
+                        if token_clip_min < 0
+                        else (token_clip if token_clip is not None else 0.05)
+                    )
+                    excess_neg = (token_clip_min - ell).clamp_min(0.0)
+                    damped = damped + excess_neg - neg_scale * torch.log1p(excess_neg / neg_scale)
+                    if needs_grad:
+                        weight = torch.where(ell < token_clip_min, 1.0 / (1.0 + excess_neg / neg_scale), weight)
+            else:
+                damped = ell.clamp(min=token_clip_min, max=token_clip)
+                if needs_grad:
+                    weight = torch.ones_like(ell)
+                    if token_clip is not None:
+                        weight = weight * (ell < token_clip).to(ell.dtype)
+                    if token_clip_min is not None:
+                        weight = weight * (ell > token_clip_min).to(ell.dtype)
+                else:
+                    weight = None
+
+            total_loss = total_loss + damped.sum()
+
+            if needs_grad:
+                g = dell_dlogps if weight is None else weight * dell_dlogps
+                if logits_are_probs:
+                    grad_chunk = torch.where(s_chunk > 1e-8, g / s_prob, torch.zeros_like(g))
+                    grad_student[start:end] = grad_chunk.to(student_logits.dtype)
+                else:
+                    grad_scaled = (g - s_prob * g.sum(dim=-1, keepdim=True)) / temperature
+                    if topk_idx is not None:
+                        grad_full = torch.zeros_like(s_chunk, dtype=student_logits.dtype)
+                        grad_full.scatter_(dim=-1, index=topk_idx, src=grad_scaled.to(student_logits.dtype))
+                        grad_student[start:end] = grad_full
+                    else:
+                        grad_student[start:end] = grad_scaled.to(student_logits.dtype)
+
+        ctx.denom = denom
+        if needs_grad:
+            ctx.save_for_backward(grad_student)
+        else:
+            ctx.save_for_backward()
+        return (total_loss / denom).to(student_logits.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.saved_tensors:
+            return (None,) * 11
+        (grad_student,) = ctx.saved_tensors
+        scale = (grad_output.float() / ctx.denom).to(grad_student.dtype)
+        return grad_student * scale, None, None, None, None, None, None, None, None, None, None
+
+
 class EMAUpdateCallback(TrainerCallback):
     """Update EMA teacher weights after each optimizer step."""
 
@@ -818,6 +944,39 @@ class OPSDTrainer(SFTTrainer):
             else:
                 out = jsd
             return out.to(student_logits.dtype)
+
+        if not teacher_logits.requires_grad and reduction in ("batchmean", "sum", "mean"):
+            beta_f = float(beta)
+            if labels is not None:
+                mask = labels != -100
+                num_valid = int(mask.sum().item())
+                if num_valid == 0:
+                    return student_logits.sum() * 0.0
+                s_flat = student_logits[mask]
+                t_flat = teacher_logits[mask]
+                denom = float(num_valid) if reduction == "batchmean" else 1.0
+            else:
+                s_flat = student_logits.reshape(-1, student_logits.size(-1))
+                t_flat = teacher_logits.reshape(-1, teacher_logits.size(-1))
+                num_valid = s_flat.size(0)
+                denom = float(student_logits.size(0)) if reduction == "batchmean" else 1.0
+
+            if reduction == "mean":
+                vocab_eff = min(top_k, s_flat.size(-1)) if (top_k is not None and top_k > 0) else s_flat.size(-1)
+                denom = float(num_valid * vocab_eff)
+
+            return _ChunkedPointwiseJSDLoss.apply(
+                s_flat,
+                t_flat,
+                beta_f,
+                float(temperature),
+                top_k,
+                float(token_clip) if token_clip is not None else None,
+                float(token_clip_min) if token_clip_min is not None else None,
+                clip_mode,
+                logits_are_probs,
+                denom,
+            )
 
         if logits_are_probs:
             student_log_probs = torch.log(student_logits.clamp_min(1e-8))

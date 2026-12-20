@@ -120,14 +120,14 @@ class CustomScriptArguments(ScriptArguments):
         },
     )
     jsd_token_clip_min: Optional[float] = field(
-        default=None,
+        default=-0.05,
         metadata={
             "help": "Optional lower bound (<= 0, e.g. -0.1 or -0.05) for two-sided signed pointwise JSD clipping/discounting. "
             "Supported when jsd_clip_mode is 'pointwise' or 'pointwise_log1p'."
         },
     )
     jsd_clip_mode: str = field(
-        default="pointwise",
+        default="pointwise_log1p",
         metadata={
             "help": "How jsd_token_clip is applied when > 0. "
             "'pointwise' (default) keeps upstream signed per-vocab hard clamp jsd.clamp(min=clip_min, max=clip). "

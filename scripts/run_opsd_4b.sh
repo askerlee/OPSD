@@ -56,5 +56,11 @@ if [[ -n "$eval_handoff" ]]; then
         OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
         OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
         bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" \
-        --resume-training --dataset aime24 --dataset aime25 "${eval_info[1]}"
+        --resume-training --dataset aime24 --dataset aime25 --dataset hmmt25 --dataset amo-bench "${eval_info[1]}"
+
+    SKIP_BASELINE=1 VAL_N="${OPSD_MINERVA_VAL_N:-4}" EXP_DIR="${eval_info[0]}" BASE_MODEL="${BASE_MODEL:-${eval_info[2]}}" \
+        OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
+        OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
+        bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" \
+        --resume-training --dataset minerva "${eval_info[1]}"
 fi

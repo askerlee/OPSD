@@ -7,18 +7,34 @@ if [[ "${OPSD_AUTO_EVAL:-1}" == "1" ]]; then
     trap 'rm -f -- "$eval_handoff"' EXIT
 fi
 
+NUM_PROCESSES="${NUM_PROCESSES:-}"
+if [[ -z "$NUM_PROCESSES" ]]; then
+    if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+        IFS=, read -r -a _visible_gpus <<< "$CUDA_VISIBLE_DEVICES"
+        NUM_PROCESSES="${#_visible_gpus[@]}"
+    else
+        NUM_PROCESSES=2
+    fi
+fi
+PER_DEVICE_BS="${PER_DEVICE_BS:-2}"
+EFF_BS="${EFF_BS:-32}"
+GRAD_ACCUM="${GRAD_ACCUM:-$(( EFF_BS / (NUM_PROCESSES * PER_DEVICE_BS) ))}"
+if (( GRAD_ACCUM < 1 )); then
+    GRAD_ACCUM=1
+fi
+
 OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --config_file accelerate.yaml \
-    --num_processes 2 \
-    --gradient_accumulation_steps 8 \
+    --num_processes "$NUM_PROCESSES" \
+    --gradient_accumulation_steps "$GRAD_ACCUM" \
     --main_process_port "${MAIN_PROCESS_PORT:-12949}" \
     opsd_train.py \
     --model_name_or_path Qwen/Qwen3-8B \
     --learning_rate 5e-6 \
     --max_grad_norm 0.1 \
-    --per_device_train_batch_size 2 \
+    --per_device_train_batch_size "$PER_DEVICE_BS" \
     --gradient_checkpointing \
-    --gradient_accumulation_steps 8 \
+    --gradient_accumulation_steps "$GRAD_ACCUM" \
     --output_dir "${OPSD_OUTPUT_DIR:-output/}" \
     --run_config qwen38b_gen1024_forkl \
     --max_steps "${OPSD_MAX_STEPS:-300}" \
@@ -56,5 +72,11 @@ if [[ -n "$eval_handoff" ]]; then
         OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
         OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
         bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" \
-        --resume-training --dataset aime24 --dataset aime25 "${eval_info[1]}"
+        --resume-training --dataset aime24 --dataset aime25 --dataset hmmt25 --dataset amo-bench "${eval_info[1]}"
+
+    SKIP_BASELINE=1 VAL_N="${OPSD_MINERVA_VAL_N:-4}" EXP_DIR="${eval_info[0]}" BASE_MODEL="${BASE_MODEL:-${eval_info[2]}}" \
+        OPSD_EVAL_WANDB_PROJECT="${eval_info[3]}" OPSD_EVAL_WANDB_ENTITY="${eval_info[4]}" \
+        OPSD_EVAL_WANDB_TRAIN_RUN_ID="${eval_info[5]}" \
+        bash "$(dirname -- "${BASH_SOURCE[0]}")/../eval/run_eval.sh" \
+        --resume-training --dataset minerva "${eval_info[1]}"
 fi

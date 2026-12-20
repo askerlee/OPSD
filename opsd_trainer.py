@@ -147,6 +147,7 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
         denom: float,
         entropy_gate: bool = False,
         normalize_by_gated: bool = False,
+        base_entropy: torch.Tensor | None = None,
         chunk_size: int = 512,
     ) -> torch.Tensor:
         num_tokens = student_logits.size(0)
@@ -205,9 +206,13 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
 
             keep_f = None
             if entropy_gate:
-                h_s = -(s_prob * s_logp).sum(dim=-1)
+                h_ref = (
+                    base_entropy[start:end].float()
+                    if base_entropy is not None
+                    else -(s_prob * s_logp).sum(dim=-1)
+                )
                 h_t = -(t_prob * t_logp).sum(dim=-1)
-                keep = h_t > h_s
+                keep = h_t > h_ref
                 num_kept += int(keep.sum().item())
                 keep_f = keep.to(damped.dtype).unsqueeze(-1)
                 damped = damped * keep_f
@@ -242,10 +247,10 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         if not ctx.saved_tensors:
-            return (None,) * 12
+            return (None,) * 13
         (grad_student,) = ctx.saved_tensors
         scale = (grad_output.float() / ctx.denom).to(grad_student.dtype)
-        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None
+        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
@@ -266,6 +271,7 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
         denom: float,
         entropy_gate: bool = False,
         normalize_by_gated: bool = False,
+        base_entropy: torch.Tensor | None = None,
         chunk_size: int = 512,
     ) -> torch.Tensor:
         num_tokens = student_logits.size(0)
@@ -347,9 +353,13 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
 
             keep_f = None
             if entropy_gate:
-                h_s = -(s_prob * s_logp).sum(dim=-1)
+                h_ref = (
+                    base_entropy[start:end].float()
+                    if base_entropy is not None
+                    else -(s_prob * s_logp).sum(dim=-1)
+                )
                 h_t = -(t_prob * t_logp).sum(dim=-1)
-                keep = h_t > h_s
+                keep = h_t > h_ref
                 num_kept += int(keep.sum().item())
                 keep_f = keep.to(damped.dtype).unsqueeze(-1)
                 damped = damped * keep_f
@@ -384,10 +394,10 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         if not ctx.saved_tensors:
-            return (None,) * 13
+            return (None,) * 14
         (grad_student,) = ctx.saved_tensors
         scale = (grad_output.float() / ctx.denom).to(grad_student.dtype)
-        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None
+        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class EMAUpdateCallback(TrainerCallback):
@@ -672,7 +682,7 @@ class OPSDTrainer(SFTTrainer):
 
         if self.teacher_entropy_gate:
             print(f"\n{'='*80}")
-            print("TEACHER ENTROPY GATE ENABLED (distill only where H(p_T) > H(p_S))")
+            print("TEACHER ENTROPY GATE ENABLED (distill only where H(p_T) > H(p_base))")
             print(f"{'='*80}\n")
 
         print(f"\n{'='*80}")
@@ -849,6 +859,27 @@ class OPSDTrainer(SFTTrainer):
                     self._signature_columns.append(column)
 
     @staticmethod
+    @torch.no_grad()
+    def _chunked_entropy(
+        logits: torch.Tensor,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        chunk_size: int = 512,
+    ) -> torch.Tensor:
+        """Compute per-token Shannon entropy H(p) in float32 chunks without materializing full (B, L, V) fp32 tensors."""
+        orig_shape = logits.shape[:-1]
+        flat = logits.reshape(-1, logits.size(-1))
+        out = torch.empty(flat.size(0), device=logits.device, dtype=torch.float32)
+        for start in range(0, flat.size(0), chunk_size):
+            end = min(start + chunk_size, flat.size(0))
+            chunk = flat[start:end].float() / temperature
+            if top_k is not None and top_k > 0:
+                chunk, _ = torch.topk(chunk, k=top_k, dim=-1)
+            logp = F.log_softmax(chunk, dim=-1)
+            out[start:end] = -(logp.exp() * logp).sum(dim=-1)
+        return out.reshape(orig_shape)
+
+    @staticmethod
     def generalized_jsd_loss(
         student_logits,
         teacher_logits,
@@ -862,6 +893,7 @@ class OPSDTrainer(SFTTrainer):
         token_clip_min=None,
         clip_mode="pointwise",
         entropy_gate=False,
+        base_entropy=None,
     ):
         """
         Compute the generalized Jensen-Shannon Divergence loss for knowledge distillation using F.kl_div. See Eq. (1)
@@ -913,10 +945,12 @@ class OPSDTrainer(SFTTrainer):
                         return student_logits.sum() * 0.0
                     s_flat = student_logits[mask]
                     t_flat = teacher_logits[mask]
+                    base_ent_flat = base_entropy[mask] if base_entropy is not None else None
                     denom = float(num_valid) if reduction == "batchmean" else 1.0
                 else:
                     s_flat = student_logits.reshape(-1, student_logits.size(-1))
                     t_flat = teacher_logits.reshape(-1, teacher_logits.size(-1))
+                    base_ent_flat = base_entropy.reshape(-1) if base_entropy is not None else None
                     num_valid = s_flat.size(0)
                     denom = float(student_logits.size(0)) if reduction == "batchmean" else 1.0
 
@@ -935,7 +969,8 @@ class OPSDTrainer(SFTTrainer):
                     logits_are_probs,
                     denom,
                     bool(entropy_gate),
-                    bool(entropy_gate and reduction == "batchmean" and labels is not None),
+                    False,
+                    base_ent_flat,
                 )
 
             # Fallback for teacher_logits.requires_grad=True or reduction="none"
@@ -976,19 +1011,14 @@ class OPSDTrainer(SFTTrainer):
             jsd = token_clip * torch.log1p(b / token_clip) if clip_mode == "bregman_log1p" else b.clamp(max=token_clip)
             if entropy_gate:
                 with torch.no_grad():
-                    ent_keep = (-(t_prob * t_logp).sum(dim=-1)) > (-(s_prob * s_logp).sum(dim=-1))
+                    h_ref = base_entropy.float() if base_entropy is not None else (-(s_prob * s_logp).sum(dim=-1))
+                    ent_keep = (-(t_prob * t_logp).sum(dim=-1)) > h_ref
                 jsd = jsd * ent_keep.to(jsd.dtype).unsqueeze(-1)
             if labels is not None:
                 mask = labels != -100
                 jsd = jsd[mask]
-                if entropy_gate:
-                    ent_keep = ent_keep[mask]
             if reduction == "batchmean":
-                if labels is not None:
-                    denom_b = ent_keep.sum().clamp_min(1) if entropy_gate else mask.sum()
-                    out = jsd.sum() / denom_b
-                else:
-                    out = jsd.sum() / jsd.size(0)
+                out = jsd.sum() / mask.sum() if labels is not None else jsd.sum() / jsd.size(0)
             elif reduction == "sum":
                 out = jsd.sum()
             elif reduction == "mean":
@@ -1006,10 +1036,12 @@ class OPSDTrainer(SFTTrainer):
                     return student_logits.sum() * 0.0
                 s_flat = student_logits[mask]
                 t_flat = teacher_logits[mask]
+                base_ent_flat = base_entropy[mask] if base_entropy is not None else None
                 denom = float(num_valid) if reduction == "batchmean" else 1.0
             else:
                 s_flat = student_logits.reshape(-1, student_logits.size(-1))
                 t_flat = teacher_logits.reshape(-1, teacher_logits.size(-1))
+                base_ent_flat = base_entropy.reshape(-1) if base_entropy is not None else None
                 num_valid = s_flat.size(0)
                 denom = float(student_logits.size(0)) if reduction == "batchmean" else 1.0
 
@@ -1029,7 +1061,8 @@ class OPSDTrainer(SFTTrainer):
                 logits_are_probs,
                 denom,
                 bool(entropy_gate),
-                bool(entropy_gate and reduction == "batchmean" and labels is not None),
+                False,
+                base_ent_flat,
             )
 
         if logits_are_probs:
@@ -1091,24 +1124,23 @@ class OPSDTrainer(SFTTrainer):
 
         if entropy_gate:
             with torch.no_grad():
-                h_s = -(student_log_probs.exp() * student_log_probs).sum(dim=-1)
+                h_ref = (
+                    base_entropy.float()
+                    if base_entropy is not None
+                    else -(student_log_probs.exp() * student_log_probs).sum(dim=-1)
+                )
                 h_t = -(teacher_log_probs.exp() * teacher_log_probs).sum(dim=-1)
-                ent_keep = h_t > h_s
+                ent_keep = h_t > h_ref
             jsd = jsd * ent_keep.to(jsd.dtype).unsqueeze(-1)
 
         # Masking
         if labels is not None:
             mask = labels != -100
             jsd = jsd[mask]
-            if entropy_gate:
-                ent_keep = ent_keep[mask]
 
         # Apply reduction
         if reduction == "batchmean":
-            if labels is not None:
-                denom_p = ent_keep.sum().clamp_min(1) if entropy_gate else mask.sum()
-                return jsd.sum() / denom_p
-            return jsd.sum() / jsd.size(0)
+            return jsd.sum() / mask.sum() if labels is not None else jsd.sum() / jsd.size(0)
         elif reduction == "sum":
             return jsd.sum()
         elif reduction == "mean":
@@ -1332,18 +1364,17 @@ class OPSDTrainer(SFTTrainer):
             )
             teacher_attention_mask = teacher_4d_attention_mask
 
-        with (
-            torch.no_grad(),
-            adapter_context,
-            self._teacher_sdpa_attention(model),
-            self._noisy_teacher_reference(
-                model, inputs.get("teacher_reference_mask"), inputs.get("apply_reference_noise", True)
-            ),
-        ):
-            outputs_teacher = model(
-                input_ids=inputs["teacher_input_ids"],
-                attention_mask=teacher_attention_mask,
-            )
+        with torch.no_grad(), adapter_context:
+            with (
+                self._teacher_sdpa_attention(model),
+                self._noisy_teacher_reference(
+                    model, inputs.get("teacher_reference_mask"), inputs.get("apply_reference_noise", True)
+                ),
+            ):
+                outputs_teacher = model(
+                    input_ids=inputs["teacher_input_ids"],
+                    attention_mask=teacher_attention_mask,
+                )
 
             teacher_logits = outputs_teacher.logits[:, teacher_prompt_len - 1 : -1, :]
 
@@ -1361,6 +1392,19 @@ class OPSDTrainer(SFTTrainer):
             if teacher_4d_attention_mask is not None:
                 del teacher_4d_attention_mask, teacher_attention_mask
             empty_cache()
+
+            base_entropy = None
+            if self.teacher_entropy_gate and not self.use_thinking_machines_loss:
+                outputs_base = model(
+                    input_ids=inputs["student_input_ids"],
+                    attention_mask=inputs["student_attention_mask"],
+                )
+                base_logits = outputs_base.logits[:, student_prompt_len - 1 : -1, :]
+                base_entropy = self._chunked_entropy(
+                    base_logits, temperature=self.temperature, top_k=self.top_k_loss
+                )
+                del outputs_base, base_logits
+                empty_cache()
 
         # === COMPUTE LOSS with only small tensors ===
         if self.use_thinking_machines_loss:
@@ -1405,8 +1449,9 @@ class OPSDTrainer(SFTTrainer):
                 token_clip_min=self.jsd_token_clip_min,
                 clip_mode=self.jsd_clip_mode,
                 entropy_gate=self.teacher_entropy_gate,
+                base_entropy=base_entropy,
             )
-            del student_logits_for_loss, teacher_logits_for_loss
+            del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 
         sft_loss = None
         if self.sft_loss_weight > 0:

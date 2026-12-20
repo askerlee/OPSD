@@ -296,8 +296,9 @@ class CustomScriptArguments(ScriptArguments):
     teacher_entropy_gate: bool = field(
         default=False,
         metadata={
-            "help": "If True, only apply OPSD distillation loss on token positions where teacher entropy exceeds "
-            "student entropy (H(p_T) > H(p_S)), filtering out privileged copy/collapse positions."
+            "help": "If True, only apply OPSD distillation loss on token positions where frozen teacher entropy exceeds "
+            "frozen base-model entropy (H(p_T) > H(p_base)), filtering out privileged copy/collapse positions without "
+            "allowing the student to close the gate."
         },
     )
     opsd_loss_weight: float = field(

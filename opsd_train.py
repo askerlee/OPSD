@@ -71,6 +71,16 @@ class OPSDArgumentParser(TrlParser):
                 default=False,
                 help=dataclass_field.metadata["help"],
             )
+        elif dataclass_field.name == "teacher_use_reference":
+            parser.add_argument(
+                "--teacher_use_reference",
+                "--teacher-use-reference",
+                type=str2bool,
+                nargs="?",
+                const=True,
+                default=True,
+                help=dataclass_field.metadata["help"],
+            )
         else:
             TrlParser._parse_dataclass_field(parser, dataclass_field)
 
@@ -301,6 +311,13 @@ class CustomScriptArguments(ScriptArguments):
             "allowing the student to close the gate."
         },
     )
+    teacher_use_reference: bool = field(
+        default=True,
+        metadata={
+            "help": "Whether the teacher sees the privileged reference prompt (True, default OPSD / privileged OPD) "
+            "or scores the student's unprivileged prompt directly (False, pure OPD with a stronger teacher)."
+        },
+    )
     opsd_loss_weight: float = field(
         default=1.0,
         metadata={"help": "Weight for the on-policy OPSD distillation loss."},
@@ -425,15 +442,25 @@ if __name__ == "__main__":
     )
 
     # Use custom run_config if provided, otherwise generate automatic name
-    noise_suffix = f"_noise{script_args.teacher_reference_noise_std}" if script_args.teacher_reference_noise else ""
+    ext_teacher_suffix = (
+        f"_teacher-{Path(training_args.teacher_model_name_or_path.rstrip('/')).name}"
+        if training_args.teacher_model_name_or_path
+        else ""
+    )
+    noref_suffix = "_noref" if not script_args.teacher_use_reference else ""
+    noise_suffix = (
+        f"_noise{script_args.teacher_reference_noise_std}"
+        if (script_args.teacher_reference_noise and script_args.teacher_use_reference)
+        else ""
+    )
     ref_bias_suffix = (
         f"_refbias{script_args.teacher_reference_attn_bias_value:g}"
-        if script_args.teacher_reference_attn_bias
+        if (script_args.teacher_reference_attn_bias and script_args.teacher_use_reference)
         else ""
     )
     meta_suffix = (
         f"_meta{script_args.teacher_meta_attn_bias_value:g}"
-        if script_args.teacher_meta_field
+        if (script_args.teacher_meta_field and script_args.teacher_use_reference)
         else ""
     )
     clip_mode_suffix = (
@@ -447,7 +474,10 @@ if __name__ == "__main__":
         else ""
     )
     ent_gate_suffix = "_entgate" if script_args.teacher_entropy_gate else ""
-    teacher_suffix = f"{noise_suffix}{ref_bias_suffix}{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}"
+    teacher_suffix = (
+        f"{ext_teacher_suffix}{noref_suffix}{noise_suffix}{ref_bias_suffix}"
+        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}"
+    )
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
         output_dir = Path(training_args.output_dir)
@@ -519,6 +549,8 @@ if __name__ == "__main__":
                 "jsd_token_clip_min": script_args.jsd_token_clip_min,
                 "jsd_clip_mode": script_args.jsd_clip_mode,
                 "teacher_entropy_gate": script_args.teacher_entropy_gate,
+                "teacher_model_name_or_path": training_args.teacher_model_name_or_path,
+                "teacher_use_reference": script_args.teacher_use_reference,
                 "use_ema_teacher": script_args.use_ema_teacher,
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
                 "opsd_loss_weight": script_args.opsd_loss_weight,
@@ -585,7 +617,27 @@ if __name__ == "__main__":
 
     training_args.model_init_kwargs = model_kwargs
 
-    # No separate teacher model needed - we use the same model with privileged info
+    external_teacher_model = None
+    if training_args.teacher_model_name_or_path:
+        from copy import copy
+
+        teacher_model_args = copy(model_args)
+        teacher_model_args.model_name_or_path = training_args.teacher_model_name_or_path
+        print(f"\n{'='*80}")
+        print(f"Loading external frozen teacher model: {training_args.teacher_model_name_or_path}")
+        print(f"Teacher uses reference prompt: {script_args.teacher_use_reference}")
+        print(f"{'='*80}\n")
+        teacher_load_kwargs = dict(model_kwargs)
+        teacher_load_kwargs.pop("device_map", None)
+        external_teacher_model = load_model_for_training(
+            teacher_model_args,
+            teacher_load_kwargs,
+            model_loader=script_args.model_loader,
+        )
+        external_teacher_model.eval()
+        external_teacher_model.requires_grad_(False)
+        if hasattr(external_teacher_model, "config"):
+            external_teacher_model.config.use_cache = False
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_args.model_name_or_path,
@@ -628,6 +680,8 @@ if __name__ == "__main__":
         jsd_token_clip_min=script_args.jsd_token_clip_min,
         jsd_clip_mode=script_args.jsd_clip_mode,
         teacher_entropy_gate=script_args.teacher_entropy_gate,
+        external_teacher_model=external_teacher_model,
+        teacher_use_reference=script_args.teacher_use_reference,
         use_ema_teacher=script_args.use_ema_teacher,
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,

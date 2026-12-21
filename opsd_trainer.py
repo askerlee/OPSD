@@ -462,6 +462,8 @@ class OPSDTrainer(SFTTrainer):
         jsd_token_clip_min: float | None = None,
         jsd_clip_mode: str = "pointwise",
         teacher_entropy_gate: bool = False,
+        external_teacher_model: PreTrainedModel | nn.Module | None = None,
+        teacher_use_reference: bool = True,
         use_ema_teacher: bool = False,
         ema_decay: float = 0.999,
         student_thinking: bool = False,
@@ -603,6 +605,12 @@ class OPSDTrainer(SFTTrainer):
         self.jsd_token_clip_min = jsd_token_clip_min
         self.jsd_clip_mode = jsd_clip_mode
         self.teacher_entropy_gate = bool(teacher_entropy_gate)
+        self.teacher_use_reference = bool(teacher_use_reference)
+        self.external_teacher_model = external_teacher_model
+        if self.external_teacher_model is not None:
+            self.external_teacher_model.eval()
+            self.external_teacher_model.requires_grad_(False)
+            self.external_teacher_model.to(self.accelerator.device)
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
         self.opsd_loss_weight = opsd_loss_weight
@@ -683,6 +691,13 @@ class OPSDTrainer(SFTTrainer):
         if self.teacher_entropy_gate:
             print(f"\n{'='*80}")
             print("TEACHER ENTROPY GATE ENABLED (distill only where H(p_T) > H(p_base))")
+            print(f"{'='*80}\n")
+
+        if self.external_teacher_model is not None or not self.teacher_use_reference:
+            print(f"\n{'='*80}")
+            print("EXTERNAL / UNPRIVILEGED TEACHER MODE (OPD)")
+            print(f"External teacher loaded: {self.external_teacher_model is not None}")
+            print(f"Teacher uses reference prompt: {self.teacher_use_reference}")
             print(f"{'='*80}\n")
 
         print(f"\n{'='*80}")
@@ -1339,44 +1354,69 @@ class OPSDTrainer(SFTTrainer):
         empty_cache()
 
         # === TEACHER FORWARD - Extract log-probs immediately ===
-        # Choose teacher context based on mode:
-        #   use_ema_teacher  → swap in EMA weights temporarily
-        #   fixed_teacher    → disable LoRA adapters (base model = initial policy)
-        #   default (dynamic)→ no-op, use current student weights
-        if self.use_ema_teacher:
-            adapter_context = self._ema_teacher_context(model)
-        elif self.fixed_teacher and is_peft_model(model):
-            adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
+        # Choose teacher model and adapter context:
+        #   external_teacher_model → separate frozen teacher (OPD / privileged OPD)
+        #   use_ema_teacher        → swap in EMA weights temporarily
+        #   fixed_teacher          → disable LoRA adapters (base model = initial policy)
+        #   default (dynamic)      → no-op, use current student weights
+        if self.external_teacher_model is not None:
+            teacher_model = self.external_teacher_model
+            teacher_adapter_context = nullcontext()
         else:
-            adapter_context = nullcontext()
+            teacher_model = model
+            if self.use_ema_teacher:
+                teacher_adapter_context = self._ema_teacher_context(model)
+            elif self.fixed_teacher and is_peft_model(model):
+                teacher_adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
+            else:
+                teacher_adapter_context = nullcontext()
 
-        teacher_attention_mask = inputs["teacher_attention_mask"]
         teacher_4d_attention_mask = None
-        if self.teacher_reference_attn_bias != 0.0 or self.teacher_meta_attn_bias != 0.0:
-            unwrapped_teacher = self.accelerator.unwrap_model(model)
-            mask_dtype = unwrapped_teacher.get_input_embeddings().weight.dtype
-            teacher_4d_attention_mask = self._build_teacher_reference_biased_attention_mask(
-                teacher_attention_mask,
-                inputs.get("teacher_reference_mask"),
-                teacher_prompt_len,
-                mask_dtype,
-                meta_mask=inputs.get("teacher_meta_mask"),
-            )
-            teacher_attention_mask = teacher_4d_attention_mask
+        if self.teacher_use_reference:
+            t_input_ids = inputs["teacher_input_ids"]
+            t_attention_mask = inputs["teacher_attention_mask"]
+            t_prompt_len = teacher_prompt_len
+            if self.teacher_reference_attn_bias != 0.0 or self.teacher_meta_attn_bias != 0.0:
+                unwrapped_teacher = (
+                    teacher_model
+                    if self.external_teacher_model is not None
+                    else self.accelerator.unwrap_model(teacher_model)
+                )
+                mask_dtype = unwrapped_teacher.get_input_embeddings().weight.dtype
+                teacher_4d_attention_mask = self._build_teacher_reference_biased_attention_mask(
+                    t_attention_mask,
+                    inputs.get("teacher_reference_mask"),
+                    t_prompt_len,
+                    mask_dtype,
+                    meta_mask=inputs.get("teacher_meta_mask"),
+                )
+                t_attention_mask = teacher_4d_attention_mask
+        else:
+            t_input_ids = inputs["student_input_ids"]
+            t_attention_mask = inputs["student_attention_mask"]
+            t_prompt_len = student_prompt_len
 
-        with torch.no_grad(), adapter_context:
-            with (
-                self._teacher_sdpa_attention(model),
-                self._noisy_teacher_reference(
-                    model, inputs.get("teacher_reference_mask"), inputs.get("apply_reference_noise", True)
-                ),
-            ):
-                outputs_teacher = model(
-                    input_ids=inputs["teacher_input_ids"],
-                    attention_mask=teacher_attention_mask,
+        with torch.no_grad(), teacher_adapter_context:
+            if self.teacher_use_reference:
+                with (
+                    self._teacher_sdpa_attention(teacher_model),
+                    self._noisy_teacher_reference(
+                        teacher_model,
+                        inputs.get("teacher_reference_mask"),
+                        inputs.get("apply_reference_noise", True),
+                    ),
+                ):
+                    outputs_teacher = teacher_model(
+                        input_ids=t_input_ids,
+                        attention_mask=t_attention_mask,
+                    )
+            else:
+                outputs_teacher = teacher_model(
+                    input_ids=t_input_ids,
+                    attention_mask=t_attention_mask,
                 )
 
-            teacher_logits = outputs_teacher.logits[:, teacher_prompt_len - 1 : -1, :]
+            teacher_logits = outputs_teacher.logits[:, t_prompt_len - 1 : -1, :]
 
             if self.use_thinking_machines_loss:
                 teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
@@ -1390,11 +1430,17 @@ class OPSDTrainer(SFTTrainer):
 
             del outputs_teacher
             if teacher_4d_attention_mask is not None:
-                del teacher_4d_attention_mask, teacher_attention_mask
+                del teacher_4d_attention_mask, t_attention_mask
             empty_cache()
 
-            base_entropy = None
-            if self.teacher_entropy_gate and not self.use_thinking_machines_loss:
+        base_entropy = None
+        if self.teacher_entropy_gate and not self.use_thinking_machines_loss:
+            base_ctx = (
+                self.accelerator.unwrap_model(model).disable_adapter()
+                if is_peft_model(model)
+                else nullcontext()
+            )
+            with torch.no_grad(), base_ctx:
                 outputs_base = model(
                     input_ids=inputs["student_input_ids"],
                     attention_mask=inputs["student_attention_mask"],

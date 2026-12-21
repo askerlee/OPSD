@@ -1503,12 +1503,13 @@ class OPSDTrainer(SFTTrainer):
             )
         else:
             # Temperature is applied inside generalized_jsd_loss
-            # Skip clipping on unprivileged (no-reference) microbatches; apply configured clipping only with reference.
+            # On unprivileged (no-reference) microbatches, use unclipped Reverse KL (beta=1.0, standard OPD);
+            # on privileged (reference) microbatches, use configured self.beta + clipping.
             opsd_loss = self.generalized_jsd_loss(
                 student_logits=student_logits_for_loss,
                 teacher_logits=teacher_logits_for_loss,
                 labels=shifted_labels,
-                beta=self.beta,
+                beta=self.beta if use_ref_this_step else 1.0,
                 temperature=self.temperature,  # Let the function handle temperature
                 top_k=self.top_k_loss,
                 token_clip=self.jsd_token_clip if use_ref_this_step else None,

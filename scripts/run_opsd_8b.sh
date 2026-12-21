@@ -22,6 +22,17 @@ GRAD_ACCUM="${GRAD_ACCUM:-$(( EFF_BS / (NUM_PROCESSES * PER_DEVICE_BS) ))}"
 if (( GRAD_ACCUM < 1 )); then
     GRAD_ACCUM=1
 fi
+for _arg in "$@"; do
+    if [[ "$_arg" == "--alternate_teacher_reference" || "$_arg" == "--alternate-teacher-reference" ]]; then
+        if (( GRAD_ACCUM < 2 )); then
+            GRAD_ACCUM=2
+            if (( PER_DEVICE_BS >= 2 )); then
+                PER_DEVICE_BS=$(( PER_DEVICE_BS / 2 ))
+            fi
+        fi
+        break
+    fi
+done
 
 OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --config_file accelerate.yaml \

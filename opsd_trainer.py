@@ -464,7 +464,7 @@ class OPSDTrainer(SFTTrainer):
         teacher_entropy_gate: bool = False,
         external_teacher_model: PreTrainedModel | nn.Module | None = None,
         teacher_use_reference: bool = True,
-        teacher_reference_prob: float | None = None,
+        alternate_teacher_reference: bool = False,
         use_ema_teacher: bool = False,
         ema_decay: float = 0.999,
         student_thinking: bool = False,
@@ -606,13 +606,8 @@ class OPSDTrainer(SFTTrainer):
         self.jsd_token_clip_min = jsd_token_clip_min
         self.jsd_clip_mode = jsd_clip_mode
         self.teacher_entropy_gate = bool(teacher_entropy_gate)
-        if teacher_reference_prob is None:
-            self.teacher_reference_prob = 1.0 if teacher_use_reference else 0.0
-        else:
-            if not 0.0 <= float(teacher_reference_prob) <= 1.0:
-                raise ValueError(f"teacher_reference_prob must be in [0, 1], got {teacher_reference_prob}.")
-            self.teacher_reference_prob = float(teacher_reference_prob)
-        self.teacher_use_reference = self.teacher_reference_prob > 0.0
+        self.alternate_teacher_reference = bool(alternate_teacher_reference)
+        self.teacher_use_reference = True if self.alternate_teacher_reference else bool(teacher_use_reference)
         self._teacher_ref_call_count = 0
         self.external_teacher_model = external_teacher_model
         if self.external_teacher_model is not None:
@@ -701,11 +696,11 @@ class OPSDTrainer(SFTTrainer):
             print("TEACHER ENTROPY GATE ENABLED (distill only where H(p_T) > H(p_base))")
             print(f"{'='*80}\n")
 
-        if self.external_teacher_model is not None or self.teacher_reference_prob < 1.0:
+        if self.external_teacher_model is not None or self.alternate_teacher_reference or not self.teacher_use_reference:
             print(f"\n{'='*80}")
             print("EXTERNAL / MIXED-REFERENCE TEACHER MODE (OPD / HYBRID)")
             print(f"External teacher loaded: {self.external_teacher_model is not None}")
-            print(f"Teacher reference probability: {self.teacher_reference_prob:g}")
+            print(f"Teacher uses reference: {self.teacher_use_reference}, alternating: {self.alternate_teacher_reference}")
             print(f"{'='*80}\n")
 
         print(f"\n{'='*80}")
@@ -1379,16 +1374,12 @@ class OPSDTrainer(SFTTrainer):
             else:
                 teacher_adapter_context = nullcontext()
 
-        if self.teacher_reference_prob <= 0.0:
-            use_ref_this_step = False
-        elif self.teacher_reference_prob >= 1.0:
-            use_ref_this_step = True
-        else:
+        if self.alternate_teacher_reference:
             call_idx = self._teacher_ref_call_count
             self._teacher_ref_call_count += 1
-            use_ref_this_step = int((call_idx + 1) * self.teacher_reference_prob) > int(
-                call_idx * self.teacher_reference_prob
-            )
+            use_ref_this_step = (call_idx % 2) == 1
+        else:
+            use_ref_this_step = self.teacher_use_reference
 
         teacher_4d_attention_mask = None
         if use_ref_this_step:

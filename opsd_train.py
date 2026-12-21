@@ -81,6 +81,16 @@ class OPSDArgumentParser(TrlParser):
                 default=True,
                 help=dataclass_field.metadata["help"],
             )
+        elif dataclass_field.name == "alternate_teacher_reference":
+            parser.add_argument(
+                "--alternate_teacher_reference",
+                "--alternate-teacher-reference",
+                type=str2bool,
+                nargs="?",
+                const=True,
+                default=False,
+                help=dataclass_field.metadata["help"],
+            )
         else:
             TrlParser._parse_dataclass_field(parser, dataclass_field)
 
@@ -318,12 +328,11 @@ class CustomScriptArguments(ScriptArguments):
             "or scores the student's unprivileged prompt directly (False, pure OPD with a stronger teacher)."
         },
     )
-    teacher_reference_prob: Optional[float] = field(
-        default=None,
+    alternate_teacher_reference: bool = field(
+        default=False,
         metadata={
-            "help": "Fraction in [0, 1] of microbatches where the teacher sees the privileged reference prompt "
-            "(e.g., 0.5 alternates unprivileged and privileged teacher deterministically). "
-            "Defaults to 1.0 when teacher_use_reference=True, or 0.0 when teacher_use_reference=False."
+            "help": "Deterministically alternate unprivileged (no-ref, Reverse KL) and privileged (with-ref) "
+            "microbatches. Requires an even gradient_accumulation_steps >= 2 so every optimizer step averages both."
         },
     )
     opsd_loss_weight: float = field(
@@ -343,13 +352,7 @@ class CustomScriptArguments(ScriptArguments):
             super().__post_init__()
         if self.jsd_token_clip is None:
             self.jsd_token_clip = 0.05 if self.jsd_clip_mode in ("pointwise", "pointwise_log1p") else 1.0
-        if self.teacher_reference_prob is None:
-            self.teacher_reference_prob = 1.0 if self.teacher_use_reference else 0.0
-        elif not 0.0 <= self.teacher_reference_prob <= 1.0:
-            raise ValueError(f"teacher_reference_prob must be in [0, 1], got {self.teacher_reference_prob}.")
-        if self.teacher_reference_prob == 0.0:
-            self.teacher_use_reference = False
-        elif not self.teacher_use_reference and self.teacher_reference_prob > 0.0:
+        if self.alternate_teacher_reference:
             self.teacher_use_reference = True
 
 
@@ -457,16 +460,24 @@ if __name__ == "__main__":
         training_args.per_device_train_batch_size * training_args.gradient_accumulation_steps * num_processes
     )
 
+    if script_args.alternate_teacher_reference and (
+        training_args.gradient_accumulation_steps < 2 or training_args.gradient_accumulation_steps % 2 != 0
+    ):
+        raise ValueError(
+            "alternate_teacher_reference=True requires an even gradient_accumulation_steps >= 2 "
+            f"(got {training_args.gradient_accumulation_steps}) so each optimizer step averages both modes."
+        )
+
     # Use custom run_config if provided, otherwise generate automatic name
     ext_teacher_suffix = (
         f"_teacher-{Path(training_args.teacher_model_name_or_path.rstrip('/')).name}"
         if training_args.teacher_model_name_or_path
         else ""
     )
-    if script_args.teacher_reference_prob == 0.0:
+    if script_args.alternate_teacher_reference:
+        noref_suffix = "_altref"
+    elif not script_args.teacher_use_reference:
         noref_suffix = "_noref"
-    elif script_args.teacher_reference_prob < 1.0:
-        noref_suffix = f"_refp{script_args.teacher_reference_prob:g}"
     else:
         noref_suffix = ""
     noise_suffix = (
@@ -572,7 +583,7 @@ if __name__ == "__main__":
                 "teacher_entropy_gate": script_args.teacher_entropy_gate,
                 "teacher_model_name_or_path": training_args.teacher_model_name_or_path,
                 "teacher_use_reference": script_args.teacher_use_reference,
-                "teacher_reference_prob": script_args.teacher_reference_prob,
+                "alternate_teacher_reference": script_args.alternate_teacher_reference,
                 "use_ema_teacher": script_args.use_ema_teacher,
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
                 "opsd_loss_weight": script_args.opsd_loss_weight,
@@ -704,7 +715,7 @@ if __name__ == "__main__":
         teacher_entropy_gate=script_args.teacher_entropy_gate,
         external_teacher_model=external_teacher_model,
         teacher_use_reference=script_args.teacher_use_reference,
-        teacher_reference_prob=script_args.teacher_reference_prob,
+        alternate_teacher_reference=script_args.alternate_teacher_reference,
         use_ema_teacher=script_args.use_ema_teacher,
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,

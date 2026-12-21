@@ -318,6 +318,14 @@ class CustomScriptArguments(ScriptArguments):
             "or scores the student's unprivileged prompt directly (False, pure OPD with a stronger teacher)."
         },
     )
+    teacher_reference_prob: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Fraction in [0, 1] of microbatches where the teacher sees the privileged reference prompt "
+            "(e.g., 0.5 alternates unprivileged and privileged teacher deterministically). "
+            "Defaults to 1.0 when teacher_use_reference=True, or 0.0 when teacher_use_reference=False."
+        },
+    )
     opsd_loss_weight: float = field(
         default=1.0,
         metadata={"help": "Weight for the on-policy OPSD distillation loss."},
@@ -335,6 +343,14 @@ class CustomScriptArguments(ScriptArguments):
             super().__post_init__()
         if self.jsd_token_clip is None:
             self.jsd_token_clip = 0.05 if self.jsd_clip_mode in ("pointwise", "pointwise_log1p") else 1.0
+        if self.teacher_reference_prob is None:
+            self.teacher_reference_prob = 1.0 if self.teacher_use_reference else 0.0
+        elif not 0.0 <= self.teacher_reference_prob <= 1.0:
+            raise ValueError(f"teacher_reference_prob must be in [0, 1], got {self.teacher_reference_prob}.")
+        if self.teacher_reference_prob == 0.0:
+            self.teacher_use_reference = False
+        elif not self.teacher_use_reference and self.teacher_reference_prob > 0.0:
+            self.teacher_use_reference = True
 
 
 def load_model_for_training(model_args, model_kwargs, model_loader: str = "auto"):
@@ -447,7 +463,12 @@ if __name__ == "__main__":
         if training_args.teacher_model_name_or_path
         else ""
     )
-    noref_suffix = "_noref" if not script_args.teacher_use_reference else ""
+    if script_args.teacher_reference_prob == 0.0:
+        noref_suffix = "_noref"
+    elif script_args.teacher_reference_prob < 1.0:
+        noref_suffix = f"_refp{script_args.teacher_reference_prob:g}"
+    else:
+        noref_suffix = ""
     noise_suffix = (
         f"_noise{script_args.teacher_reference_noise_std}"
         if (script_args.teacher_reference_noise and script_args.teacher_use_reference)
@@ -551,6 +572,7 @@ if __name__ == "__main__":
                 "teacher_entropy_gate": script_args.teacher_entropy_gate,
                 "teacher_model_name_or_path": training_args.teacher_model_name_or_path,
                 "teacher_use_reference": script_args.teacher_use_reference,
+                "teacher_reference_prob": script_args.teacher_reference_prob,
                 "use_ema_teacher": script_args.use_ema_teacher,
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
                 "opsd_loss_weight": script_args.opsd_loss_weight,
@@ -682,6 +704,7 @@ if __name__ == "__main__":
         teacher_entropy_gate=script_args.teacher_entropy_gate,
         external_teacher_model=external_teacher_model,
         teacher_use_reference=script_args.teacher_use_reference,
+        teacher_reference_prob=script_args.teacher_reference_prob,
         use_ema_teacher=script_args.use_ema_teacher,
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,

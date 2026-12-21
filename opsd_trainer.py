@@ -1453,7 +1453,7 @@ class OPSDTrainer(SFTTrainer):
             empty_cache()
 
         base_entropy = None
-        if self.teacher_entropy_gate and not self.use_thinking_machines_loss:
+        if self.teacher_entropy_gate and use_ref_this_step and not self.use_thinking_machines_loss:
             base_ctx = (
                 self.accelerator.unwrap_model(model).disable_adapter()
                 if is_peft_model(model)
@@ -1503,6 +1503,7 @@ class OPSDTrainer(SFTTrainer):
             )
         else:
             # Temperature is applied inside generalized_jsd_loss
+            # Skip clipping on unprivileged (no-reference) microbatches; apply configured clipping only with reference.
             opsd_loss = self.generalized_jsd_loss(
                 student_logits=student_logits_for_loss,
                 teacher_logits=teacher_logits_for_loss,
@@ -1510,11 +1511,11 @@ class OPSDTrainer(SFTTrainer):
                 beta=self.beta,
                 temperature=self.temperature,  # Let the function handle temperature
                 top_k=self.top_k_loss,
-                token_clip=self.jsd_token_clip,
-                token_clip_min=self.jsd_token_clip_min,
+                token_clip=self.jsd_token_clip if use_ref_this_step else None,
+                token_clip_min=self.jsd_token_clip_min if use_ref_this_step else None,
                 clip_mode=self.jsd_clip_mode,
-                entropy_gate=self.teacher_entropy_gate,
-                base_entropy=base_entropy,
+                entropy_gate=self.teacher_entropy_gate if use_ref_this_step else False,
+                base_entropy=base_entropy if use_ref_this_step else None,
             )
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 

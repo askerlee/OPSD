@@ -13,10 +13,17 @@ esac
 EXP_DIR="${EXP_DIR:-$SCRIPT_DIR/../output/${model_tag}_gen1024_forkl}"
 export OPSD_EVAL_WANDB_PROJECT="${OPSD_EVAL_WANDB_PROJECT:-OPSD}"
 export OPSD_EVAL_WANDB_EXP_DIR="$EXP_DIR"
-TENSOR_PARALLEL_SIZE=1
-if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
-    IFS=, read -r -a visible_devices <<< "$CUDA_VISIBLE_DEVICES"
-    TENSOR_PARALLEL_SIZE="${#visible_devices[@]}"
+if [[ -z "${TENSOR_PARALLEL_SIZE:-}" ]]; then
+    TENSOR_PARALLEL_SIZE=1
+    if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+        IFS=, read -r -a visible_devices <<< "$CUDA_VISIBLE_DEVICES"
+        num_gpus="${#visible_devices[@]}"
+        tp=1
+        while (( tp * 2 <= num_gpus )); do
+            tp=$(( tp * 2 ))
+        done
+        TENSOR_PARALLEL_SIZE="$tp"
+    fi
 fi
 VAL_N="${VAL_N:-12}"
 datasets=()

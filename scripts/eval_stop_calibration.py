@@ -21,14 +21,8 @@ import torch.nn.functional as F
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-WRAP_WORDS = [
-    "Therefore", "Thus", "So", "Hence", "Finally",
-    "Therefore,", "Thus,", "So,", "Hence,", "Great", "Done", "Conclusion",
-]
-RECHECK_WORDS = [
-    "Wait", "Alternatively", "Let", "But", "However", "Actually", "Hmm", "Hold",
-    "Wait,", "Alternatively,", "But,", "However,", "Hmm,",
-]
+WRAP_WORDS = ["Therefore", "Thus", "So", "Hence", "Finally", "Great", "Done", "Conclusion"]
+RECHECK_WORDS = ["Wait", "Alternatively", "Let", "But", "However", "Actually", "Hmm", "Hold"]
 
 
 def parse_args():

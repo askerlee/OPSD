@@ -130,6 +130,20 @@ def _compute_reasoning_cue_metrics(completions: list[str]) -> dict[str, float]:
     }
 
 
+WR_WRAP_WORDS = ("Therefore", "Thus", "So", "Hence", "Finally", "Great", "Done", "Conclusion")
+WR_RECHECK_WORDS = ("Wait", "Alternatively", "Let", "But", "However", "Actually", "Hmm", "Hold")
+
+
+def _collect_wr_token_ids(tokenizer, words) -> list[int]:
+    ids = set()
+    for w in words:
+        for variant in (w, " " + w, "\n" + w):
+            enc = tokenizer.encode(variant, add_special_tokens=False)
+            if len(enc) == 1:
+                ids.add(enc[0])
+    return sorted(ids)
+
+
 class _ChunkedBregmanJSDLoss(torch.autograd.Function):
     """Memory-efficient float32 chunked per-vocab non-negative Bregman JSD/KL loss."""
 
@@ -148,6 +162,10 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
         entropy_gate: bool = False,
         normalize_by_gated: bool = False,
         base_entropy: torch.Tensor | None = None,
+        wr_pos_weight: float = 1.0,
+        wr_wrap_ids: torch.Tensor | None = None,
+        wr_recheck_ids: torch.Tensor | None = None,
+        wr_all_ids: torch.Tensor | None = None,
         chunk_size: int = 512,
     ) -> torch.Tensor:
         num_tokens = student_logits.size(0)
@@ -155,6 +173,14 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
         grad_student = torch.empty_like(student_logits) if needs_grad else None
         total_loss = student_logits.new_zeros((), dtype=torch.float32)
         num_kept = 0
+        wr_active = (
+            wr_pos_weight != 1.0
+            and wr_wrap_ids is not None
+            and wr_recheck_ids is not None
+            and wr_all_ids is not None
+        )
+        if wr_active and top_k is not None and top_k > 0:
+            raise ValueError("wr_pos_weight != 1.0 requires top_k=None (full vocabulary).")
 
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
@@ -217,12 +243,24 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
                 keep_f = keep.to(damped.dtype).unsqueeze(-1)
                 damped = damped * keep_f
 
+            wr_scale = None
+            if wr_active:
+                s_pw = s_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                s_pr = s_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                t_pw = t_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                t_pr = t_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
+                wr_scale = torch.where(wr_pos, wr_pos_weight, 1.0).to(damped.dtype).unsqueeze(-1)
+                damped[:, wr_all_ids] = damped[:, wr_all_ids] * wr_scale
+
             total_loss = total_loss + damped.sum()
 
             if needs_grad:
                 g = weight * db_dlogps
                 if keep_f is not None:
                     g = g * keep_f
+                if wr_scale is not None:
+                    g[:, wr_all_ids] = g[:, wr_all_ids] * wr_scale
                 if logits_are_probs:
                     grad_chunk = torch.where(s_chunk > 1e-8, g / s_prob, torch.zeros_like(g))
                     grad_student[start:end] = grad_chunk.to(student_logits.dtype)
@@ -247,10 +285,10 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         if not ctx.saved_tensors:
-            return (None,) * 13
+            return (None,) * 17
         (grad_student,) = ctx.saved_tensors
         scale = (grad_output.float() / ctx.denom).to(grad_student.dtype)
-        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None
+        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
@@ -272,6 +310,10 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
         entropy_gate: bool = False,
         normalize_by_gated: bool = False,
         base_entropy: torch.Tensor | None = None,
+        wr_pos_weight: float = 1.0,
+        wr_wrap_ids: torch.Tensor | None = None,
+        wr_recheck_ids: torch.Tensor | None = None,
+        wr_all_ids: torch.Tensor | None = None,
         chunk_size: int = 512,
     ) -> torch.Tensor:
         num_tokens = student_logits.size(0)
@@ -279,6 +321,14 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
         grad_student = torch.empty_like(student_logits) if needs_grad else None
         total_loss = student_logits.new_zeros((), dtype=torch.float32)
         num_kept = 0
+        wr_active = (
+            wr_pos_weight != 1.0
+            and wr_wrap_ids is not None
+            and wr_recheck_ids is not None
+            and wr_all_ids is not None
+        )
+        if wr_active and top_k is not None and top_k > 0:
+            raise ValueError("wr_pos_weight != 1.0 requires top_k=None (full vocabulary).")
 
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
@@ -364,12 +414,26 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
                 keep_f = keep.to(damped.dtype).unsqueeze(-1)
                 damped = damped * keep_f
 
+            wr_scale = None
+            if wr_active:
+                s_pw = s_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                s_pr = s_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                t_pw = t_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                t_pr = t_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
+                wr_scale = torch.where(wr_pos, wr_pos_weight, 1.0).to(damped.dtype).unsqueeze(-1)
+                damped[:, wr_all_ids] = damped[:, wr_all_ids] * wr_scale
+
             total_loss = total_loss + damped.sum()
 
             if needs_grad:
                 g = dell_dlogps if weight is None else weight * dell_dlogps
                 if keep_f is not None:
                     g = g * keep_f
+                if wr_scale is not None:
+                    if weight is None and keep_f is None:
+                        g = g.clone()
+                    g[:, wr_all_ids] = g[:, wr_all_ids] * wr_scale
                 if logits_are_probs:
                     grad_chunk = torch.where(s_chunk > 1e-8, g / s_prob, torch.zeros_like(g))
                     grad_student[start:end] = grad_chunk.to(student_logits.dtype)
@@ -394,10 +458,10 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         if not ctx.saved_tensors:
-            return (None,) * 14
+            return (None,) * 18
         (grad_student,) = ctx.saved_tensors
         scale = (grad_output.float() / ctx.denom).to(grad_student.dtype)
-        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class EMAUpdateCallback(TrainerCallback):
@@ -462,6 +526,7 @@ class OPSDTrainer(SFTTrainer):
         jsd_token_clip_min: float | None = None,
         jsd_clip_mode: str = "pointwise",
         teacher_entropy_gate: bool = False,
+        wr_pos_weight: float = 1.0,
         external_teacher_model: PreTrainedModel | nn.Module | None = None,
         teacher_use_reference: bool = True,
         alternate_teacher_reference: bool = False,
@@ -512,6 +577,10 @@ class OPSDTrainer(SFTTrainer):
                 raise ValueError(
                     "jsd_token_clip_min is only supported when jsd_clip_mode is 'pointwise' or 'pointwise_log1p'."
                 )
+        if not isfinite(wr_pos_weight) or wr_pos_weight < 0.0:
+            raise ValueError(f"wr_pos_weight must be finite and >= 0.0, got {wr_pos_weight}.")
+        if wr_pos_weight != 1.0 and top_k_loss is not None and top_k_loss > 0:
+            raise ValueError("wr_pos_weight != 1.0 requires top_k_loss=0 (full vocabulary).")
         self.reference_noise_on_prob = reference_noise_on_prob
         self.teacher_reference_noise_std = (
             teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
@@ -606,6 +675,26 @@ class OPSDTrainer(SFTTrainer):
         self.jsd_token_clip_min = jsd_token_clip_min
         self.jsd_clip_mode = jsd_clip_mode
         self.teacher_entropy_gate = bool(teacher_entropy_gate)
+        self.wr_pos_weight = float(wr_pos_weight)
+        self._wr_wrap_ids = None
+        self._wr_recheck_ids = None
+        self._wr_all_ids = None
+        if self.wr_pos_weight != 1.0:
+            tok = getattr(self.processing_class, "tokenizer", self.processing_class)
+            wrap_ids = _collect_wr_token_ids(tok, WR_WRAP_WORDS)
+            recheck_ids = _collect_wr_token_ids(tok, WR_RECHECK_WORDS)
+            all_ids = sorted(set(wrap_ids) | set(recheck_ids))
+            if not wrap_ids or not recheck_ids:
+                raise ValueError("Failed to collect wrap/recheck single-token IDs from tokenizer.")
+            dev = self.accelerator.device
+            self._wr_wrap_ids = torch.tensor(wrap_ids, dtype=torch.long, device=dev)
+            self._wr_recheck_ids = torch.tensor(recheck_ids, dtype=torch.long, device=dev)
+            self._wr_all_ids = torch.tensor(all_ids, dtype=torch.long, device=dev)
+            if self.accelerator.is_main_process:
+                print(
+                    f"Asymmetric W/R reweighting enabled (wr_pos_weight={self.wr_pos_weight:g}): "
+                    f"{len(wrap_ids)} wrap IDs, {len(recheck_ids)} recheck IDs ({len(all_ids)} union)."
+                )
         self.alternate_teacher_reference = bool(alternate_teacher_reference)
         self.teacher_use_reference = True if self.alternate_teacher_reference else bool(teacher_use_reference)
         self._teacher_ref_call_count = 0
@@ -912,6 +1001,10 @@ class OPSDTrainer(SFTTrainer):
         clip_mode="pointwise",
         entropy_gate=False,
         base_entropy=None,
+        wr_pos_weight=1.0,
+        wr_wrap_ids=None,
+        wr_recheck_ids=None,
+        wr_all_ids=None,
     ):
         """
         Compute the generalized Jensen-Shannon Divergence loss for knowledge distillation using F.kl_div. See Eq. (1)
@@ -989,6 +1082,10 @@ class OPSDTrainer(SFTTrainer):
                     bool(entropy_gate),
                     False,
                     base_ent_flat,
+                    float(wr_pos_weight),
+                    wr_wrap_ids,
+                    wr_recheck_ids,
+                    wr_all_ids,
                 )
 
             # Fallback for teacher_logits.requires_grad=True or reduction="none"
@@ -1032,6 +1129,18 @@ class OPSDTrainer(SFTTrainer):
                     h_ref = base_entropy.float() if base_entropy is not None else (-(s_prob * s_logp).sum(dim=-1))
                     ent_keep = (-(t_prob * t_logp).sum(dim=-1)) > h_ref
                 jsd = jsd * ent_keep.to(jsd.dtype).unsqueeze(-1)
+            if wr_pos_weight != 1.0 and wr_wrap_ids is not None and wr_recheck_ids is not None and wr_all_ids is not None:
+                if top_k is not None and top_k > 0:
+                    raise ValueError("wr_pos_weight != 1.0 requires top_k=None (full vocabulary).")
+                with torch.no_grad():
+                    s_pw = s_prob[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                    s_pr = s_prob[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                    t_pw = t_prob[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                    t_pr = t_prob[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                    wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
+                    wr_w = torch.ones_like(jsd)
+                    wr_w[..., wr_all_ids] = torch.where(wr_pos, float(wr_pos_weight), 1.0).to(jsd.dtype).unsqueeze(-1)
+                jsd = jsd * wr_w
             if labels is not None:
                 mask = labels != -100
                 jsd = jsd[mask]
@@ -1081,6 +1190,10 @@ class OPSDTrainer(SFTTrainer):
                 bool(entropy_gate),
                 False,
                 base_ent_flat,
+                float(wr_pos_weight),
+                wr_wrap_ids,
+                wr_recheck_ids,
+                wr_all_ids,
             )
 
         if logits_are_probs:
@@ -1150,6 +1263,21 @@ class OPSDTrainer(SFTTrainer):
                 h_t = -(teacher_log_probs.exp() * teacher_log_probs).sum(dim=-1)
                 ent_keep = h_t > h_ref
             jsd = jsd * ent_keep.to(jsd.dtype).unsqueeze(-1)
+
+        if wr_pos_weight != 1.0 and wr_wrap_ids is not None and wr_recheck_ids is not None and wr_all_ids is not None:
+            if top_k is not None and top_k > 0:
+                raise ValueError("wr_pos_weight != 1.0 requires top_k=None (full vocabulary).")
+            with torch.no_grad():
+                s_p = student_log_probs.exp()
+                t_p = teacher_log_probs.exp()
+                s_pw = s_p[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                s_pr = s_p[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                t_pw = t_p[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
+                t_pr = t_p[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
+                wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
+                wr_w = torch.ones_like(jsd)
+                wr_w[..., wr_all_ids] = torch.where(wr_pos, float(wr_pos_weight), 1.0).to(jsd.dtype).unsqueeze(-1)
+            jsd = jsd * wr_w
 
         # Masking
         if labels is not None:
@@ -1508,6 +1636,10 @@ class OPSDTrainer(SFTTrainer):
                 clip_mode=self.jsd_clip_mode,
                 entropy_gate=self.teacher_entropy_gate if use_ref_this_step else False,
                 base_entropy=base_entropy if use_ref_this_step else None,
+                wr_pos_weight=self.wr_pos_weight if use_ref_this_step else 1.0,
+                wr_wrap_ids=self._wr_wrap_ids if use_ref_this_step else None,
+                wr_recheck_ids=self._wr_recheck_ids if use_ref_this_step else None,
+                wr_all_ids=self._wr_all_ids if use_ref_this_step else None,
             )
             del student_logits_for_loss, teacher_logits_for_loss, base_entropy
 

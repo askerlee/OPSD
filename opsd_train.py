@@ -321,6 +321,14 @@ class CustomScriptArguments(ScriptArguments):
             "allowing the student to close the gate."
         },
     )
+    wr_pos_weight: float = field(
+        default=1.0,
+        metadata={
+            "help": "Asymmetric weight applied to wrap-up/recheck vocab entries on privileged (with-ref) microbatches "
+            "whenever the teacher pushes wrap-vs-recheck log-odds upward relative to the student (Δ_T(W/R) > 0). "
+            "1.0 disables reweighting; e.g. 0.05 balances the ~20x positive-vs-negative teacher judge asymmetry."
+        },
+    )
     teacher_use_reference: bool = field(
         default=True,
         metadata={
@@ -506,9 +514,10 @@ if __name__ == "__main__":
         else ""
     )
     ent_gate_suffix = "_entgate" if script_args.teacher_entropy_gate else ""
+    wr_suffix = f"_wrpos{script_args.wr_pos_weight:g}" if script_args.wr_pos_weight != 1.0 else ""
     teacher_suffix = (
         f"{ext_teacher_suffix}{noref_suffix}{noise_suffix}{ref_bias_suffix}"
-        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}"
+        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}"
     )
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
@@ -581,6 +590,7 @@ if __name__ == "__main__":
                 "jsd_token_clip_min": script_args.jsd_token_clip_min,
                 "jsd_clip_mode": script_args.jsd_clip_mode,
                 "teacher_entropy_gate": script_args.teacher_entropy_gate,
+                "wr_pos_weight": script_args.wr_pos_weight,
                 "teacher_model_name_or_path": training_args.teacher_model_name_or_path,
                 "teacher_use_reference": script_args.teacher_use_reference,
                 "alternate_teacher_reference": script_args.alternate_teacher_reference,
@@ -713,6 +723,7 @@ if __name__ == "__main__":
         jsd_token_clip_min=script_args.jsd_token_clip_min,
         jsd_clip_mode=script_args.jsd_clip_mode,
         teacher_entropy_gate=script_args.teacher_entropy_gate,
+        wr_pos_weight=script_args.wr_pos_weight,
         external_teacher_model=external_teacher_model,
         teacher_use_reference=script_args.teacher_use_reference,
         alternate_teacher_reference=script_args.alternate_teacher_reference,

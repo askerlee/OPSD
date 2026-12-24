@@ -58,7 +58,7 @@ OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
     --beta 0 \
     --use_vllm \
     --vllm_mode colocate \
-    --vllm_gpu_memory_utilization "${OPSD_VLLM_GPU_MEMORY_UTILIZATION:-0.35}" \
+    --vllm_gpu_memory_utilization "${OPSD_VLLM_GPU_MEMORY_UTILIZATION:-0.2}" \
     --vllm_tensor_parallel_size 1 \
     --use_peft \
     --lora_r 64 \

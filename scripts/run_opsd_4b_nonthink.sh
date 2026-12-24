@@ -22,7 +22,7 @@ accelerate launch \
     --beta 0 \
     --use_vllm \
     --vllm_mode colocate \
-    --vllm_gpu_memory_utilization 0.6 \
+    --vllm_gpu_memory_utilization 0.2 \
     --vllm_tensor_parallel_size 1 \
     --use_peft \
     --lora_r 64 \

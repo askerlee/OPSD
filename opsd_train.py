@@ -324,9 +324,10 @@ class CustomScriptArguments(ScriptArguments):
     wr_pos_weight: float = field(
         default=1.0,
         metadata={
-            "help": "Asymmetric weight applied to wrap-up/recheck vocab entries on privileged (with-ref) microbatches "
-            "whenever the teacher pushes wrap-vs-recheck log-odds upward relative to the student (Δ_T(W/R) > 0). "
-            "1.0 disables reweighting; e.g. 0.05 balances the ~20x positive-vs-negative teacher judge asymmetry."
+            "help": "Position-level weight applied on privileged (with-ref) microbatches at wrap/recheck decision "
+            "points (P_S(W∪R) + P_T(W∪R) > 0.1) whenever the teacher pushes wrap-vs-recheck log-odds upward "
+            "relative to the student (Δ_T(W/R) > 0). 1.0 disables reweighting; e.g. 0.05 balances the ~20x "
+            "positive-vs-negative teacher judge asymmetry without breaking softmax gradient normalization."
         },
     )
     teacher_use_reference: bool = field(

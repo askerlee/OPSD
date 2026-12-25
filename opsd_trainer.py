@@ -245,13 +245,16 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
 
             wr_scale = None
             if wr_active:
-                s_pw = s_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                s_pr = s_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                t_pw = t_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                t_pr = t_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
-                wr_scale = torch.where(wr_pos, wr_pos_weight, 1.0).to(damped.dtype).unsqueeze(-1)
-                damped[:, wr_all_ids] = damped[:, wr_all_ids] * wr_scale
+                s_pw = s_prob[:, wr_wrap_ids].sum(dim=-1)
+                s_pr = s_prob[:, wr_recheck_ids].sum(dim=-1)
+                t_pw = t_prob[:, wr_wrap_ids].sum(dim=-1)
+                t_pr = t_prob[:, wr_recheck_ids].sum(dim=-1)
+                is_wr_pos = (s_pw + s_pr + t_pw + t_pr) > 0.1
+                wr_up = (t_pw.clamp_min(1e-12) * s_pr.clamp_min(1e-12)) > (
+                    s_pw.clamp_min(1e-12) * t_pr.clamp_min(1e-12)
+                )
+                wr_scale = torch.where(is_wr_pos & wr_up, wr_pos_weight, 1.0).to(damped.dtype).unsqueeze(-1)
+                damped = damped * wr_scale
 
             total_loss = total_loss + damped.sum()
 
@@ -260,7 +263,7 @@ class _ChunkedBregmanJSDLoss(torch.autograd.Function):
                 if keep_f is not None:
                     g = g * keep_f
                 if wr_scale is not None:
-                    g[:, wr_all_ids] = g[:, wr_all_ids] * wr_scale
+                    g = g * wr_scale
                 if logits_are_probs:
                     grad_chunk = torch.where(s_chunk > 1e-8, g / s_prob, torch.zeros_like(g))
                     grad_student[start:end] = grad_chunk.to(student_logits.dtype)
@@ -416,13 +419,16 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
 
             wr_scale = None
             if wr_active:
-                s_pw = s_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                s_pr = s_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                t_pw = t_prob[:, wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                t_pr = t_prob[:, wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
-                wr_scale = torch.where(wr_pos, wr_pos_weight, 1.0).to(damped.dtype).unsqueeze(-1)
-                damped[:, wr_all_ids] = damped[:, wr_all_ids] * wr_scale
+                s_pw = s_prob[:, wr_wrap_ids].sum(dim=-1)
+                s_pr = s_prob[:, wr_recheck_ids].sum(dim=-1)
+                t_pw = t_prob[:, wr_wrap_ids].sum(dim=-1)
+                t_pr = t_prob[:, wr_recheck_ids].sum(dim=-1)
+                is_wr_pos = (s_pw + s_pr + t_pw + t_pr) > 0.1
+                wr_up = (t_pw.clamp_min(1e-12) * s_pr.clamp_min(1e-12)) > (
+                    s_pw.clamp_min(1e-12) * t_pr.clamp_min(1e-12)
+                )
+                wr_scale = torch.where(is_wr_pos & wr_up, wr_pos_weight, 1.0).to(damped.dtype).unsqueeze(-1)
+                damped = damped * wr_scale
 
             total_loss = total_loss + damped.sum()
 
@@ -431,9 +437,7 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
                 if keep_f is not None:
                     g = g * keep_f
                 if wr_scale is not None:
-                    if weight is None and keep_f is None:
-                        g = g.clone()
-                    g[:, wr_all_ids] = g[:, wr_all_ids] * wr_scale
+                    g = g * wr_scale
                 if logits_are_probs:
                     grad_chunk = torch.where(s_chunk > 1e-8, g / s_prob, torch.zeros_like(g))
                     grad_student[start:end] = grad_chunk.to(student_logits.dtype)
@@ -1129,18 +1133,20 @@ class OPSDTrainer(SFTTrainer):
                     h_ref = base_entropy.float() if base_entropy is not None else (-(s_prob * s_logp).sum(dim=-1))
                     ent_keep = (-(t_prob * t_logp).sum(dim=-1)) > h_ref
                 jsd = jsd * ent_keep.to(jsd.dtype).unsqueeze(-1)
-            if wr_pos_weight != 1.0 and wr_wrap_ids is not None and wr_recheck_ids is not None and wr_all_ids is not None:
+            if wr_pos_weight != 1.0 and wr_wrap_ids is not None and wr_recheck_ids is not None:
                 if top_k is not None and top_k > 0:
                     raise ValueError("wr_pos_weight != 1.0 requires top_k=None (full vocabulary).")
                 with torch.no_grad():
-                    s_pw = s_prob[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                    s_pr = s_prob[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                    t_pw = t_prob[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                    t_pr = t_prob[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                    wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
-                    wr_w = torch.ones_like(jsd)
-                    wr_w[..., wr_all_ids] = torch.where(wr_pos, float(wr_pos_weight), 1.0).to(jsd.dtype).unsqueeze(-1)
-                jsd = jsd * wr_w
+                    s_pw = s_prob[..., wr_wrap_ids].sum(dim=-1)
+                    s_pr = s_prob[..., wr_recheck_ids].sum(dim=-1)
+                    t_pw = t_prob[..., wr_wrap_ids].sum(dim=-1)
+                    t_pr = t_prob[..., wr_recheck_ids].sum(dim=-1)
+                    is_wr_pos = (s_pw + s_pr + t_pw + t_pr) > 0.1
+                    wr_up = (t_pw.clamp_min(1e-12) * s_pr.clamp_min(1e-12)) > (
+                        s_pw.clamp_min(1e-12) * t_pr.clamp_min(1e-12)
+                    )
+                    wr_scale = torch.where(is_wr_pos & wr_up, float(wr_pos_weight), 1.0).to(jsd.dtype).unsqueeze(-1)
+                jsd = jsd * wr_scale
             if labels is not None:
                 mask = labels != -100
                 jsd = jsd[mask]
@@ -1264,20 +1270,22 @@ class OPSDTrainer(SFTTrainer):
                 ent_keep = h_t > h_ref
             jsd = jsd * ent_keep.to(jsd.dtype).unsqueeze(-1)
 
-        if wr_pos_weight != 1.0 and wr_wrap_ids is not None and wr_recheck_ids is not None and wr_all_ids is not None:
+        if wr_pos_weight != 1.0 and wr_wrap_ids is not None and wr_recheck_ids is not None:
             if top_k is not None and top_k > 0:
                 raise ValueError("wr_pos_weight != 1.0 requires top_k=None (full vocabulary).")
             with torch.no_grad():
                 s_p = student_log_probs.exp()
                 t_p = teacher_log_probs.exp()
-                s_pw = s_p[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                s_pr = s_p[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                t_pw = t_p[..., wr_wrap_ids].sum(dim=-1).clamp_min(1e-12)
-                t_pr = t_p[..., wr_recheck_ids].sum(dim=-1).clamp_min(1e-12)
-                wr_pos = (t_pw * s_pr) > (s_pw * t_pr)
-                wr_w = torch.ones_like(jsd)
-                wr_w[..., wr_all_ids] = torch.where(wr_pos, float(wr_pos_weight), 1.0).to(jsd.dtype).unsqueeze(-1)
-            jsd = jsd * wr_w
+                s_pw = s_p[..., wr_wrap_ids].sum(dim=-1)
+                s_pr = s_p[..., wr_recheck_ids].sum(dim=-1)
+                t_pw = t_p[..., wr_wrap_ids].sum(dim=-1)
+                t_pr = t_p[..., wr_recheck_ids].sum(dim=-1)
+                is_wr_pos = (s_pw + s_pr + t_pw + t_pr) > 0.1
+                wr_up = (t_pw.clamp_min(1e-12) * s_pr.clamp_min(1e-12)) > (
+                    s_pw.clamp_min(1e-12) * t_pr.clamp_min(1e-12)
+                )
+                wr_scale = torch.where(is_wr_pos & wr_up, float(wr_pos_weight), 1.0).to(jsd.dtype).unsqueeze(-1)
+            jsd = jsd * wr_scale
 
         # Masking
         if labels is not None:

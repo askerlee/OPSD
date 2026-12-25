@@ -292,11 +292,18 @@ class CustomScriptArguments(ScriptArguments):
             "reference-answer tokens across all heads and layers."
         },
     )
-    teacher_reference_attn_bias_value: float = field(
+    teacher_reference_attn_bias_start: float = field(
         default=-2.0,
         metadata={
-            "help": "Additive pre-softmax attention logit bias on completion -> teacher reference attention "
-            "when teacher_reference_attn_bias is enabled (e.g., -1.0, -2.0, -4.0)."
+            "help": "Initial additive pre-softmax attention logit bias on completion -> teacher reference attention "
+            "when teacher_reference_attn_bias is enabled (e.g., -1.0, -2.0)."
+        },
+    )
+    teacher_ref_attn_bias_end: Optional[float] = field(
+        default=-4.0,
+        metadata={
+            "help": "Final teacher reference attention logit bias at max_steps when teacher_reference_attn_bias is "
+            "enabled (default -4.0; set equal to teacher_reference_attn_bias_start for a fixed teacher bias)."
         },
     )
     student_ref_attn_bias_start: Optional[float] = field(
@@ -516,11 +523,14 @@ if __name__ == "__main__":
         if (script_args.teacher_reference_noise and script_args.teacher_use_reference)
         else ""
     )
-    ref_bias_suffix = (
-        f"_refbias{script_args.teacher_reference_attn_bias_value:g}"
-        if (script_args.teacher_reference_attn_bias and script_args.teacher_use_reference)
-        else ""
-    )
+    if script_args.teacher_reference_attn_bias and script_args.teacher_use_reference:
+        t_end = script_args.teacher_ref_attn_bias_end
+        if t_end is not None and t_end != script_args.teacher_reference_attn_bias_start:
+            ref_bias_suffix = f"_refbias{script_args.teacher_reference_attn_bias_start:g}to{t_end:g}"
+        else:
+            ref_bias_suffix = f"_refbias{script_args.teacher_reference_attn_bias_start:g}"
+    else:
+        ref_bias_suffix = ""
     meta_suffix = (
         f"_meta{script_args.teacher_meta_attn_bias_value:g}"
         if (script_args.teacher_meta_field and script_args.teacher_use_reference)
@@ -631,7 +641,12 @@ if __name__ == "__main__":
                 "teacher_reference_noise_std": script_args.teacher_reference_noise_std,
                 "reference_noise_on_prob": script_args.reference_noise_on_prob,
                 "teacher_reference_attn_bias": script_args.teacher_reference_attn_bias,
-                "teacher_reference_attn_bias_value": script_args.teacher_reference_attn_bias_value,
+                "teacher_reference_attn_bias_start": script_args.teacher_reference_attn_bias_start,
+                "teacher_ref_attn_bias_end": (
+                    script_args.teacher_ref_attn_bias_end
+                    if script_args.teacher_reference_attn_bias
+                    else None
+                ),
                 "student_ref_attn_bias_start": script_args.student_ref_attn_bias_start,
                 "student_ref_attn_bias_end": (
                     script_args.student_ref_attn_bias_end
@@ -795,7 +810,8 @@ if __name__ == "__main__":
         teacher_reference_noise_std=script_args.teacher_reference_noise_std,
         reference_noise_on_prob=script_args.reference_noise_on_prob,
         teacher_reference_attn_bias=script_args.teacher_reference_attn_bias,
-        teacher_reference_attn_bias_value=script_args.teacher_reference_attn_bias_value,
+        teacher_reference_attn_bias_start=script_args.teacher_reference_attn_bias_start,
+        teacher_ref_attn_bias_end=script_args.teacher_ref_attn_bias_end,
         student_ref_attn_bias_start=script_args.student_ref_attn_bias_start,
         student_ref_attn_bias_end=script_args.student_ref_attn_bias_end,
         student_ref_anneal_ratio=script_args.student_ref_anneal_ratio,

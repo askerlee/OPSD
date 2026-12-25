@@ -554,7 +554,8 @@ class OPSDTrainer(SFTTrainer):
         teacher_reference_noise_std: float = 0.1,
         reference_noise_on_prob: float = 1,
         teacher_reference_attn_bias: bool = False,
-        teacher_reference_attn_bias_value: float = -1.0,
+        teacher_reference_attn_bias_start: float = -2.0,
+        teacher_ref_attn_bias_end: float | None = -4.0,
         student_ref_attn_bias_start: float | None = None,
         student_ref_attn_bias_end: float = -6.0,
         student_ref_anneal_ratio: float = 0.67,
@@ -565,8 +566,10 @@ class OPSDTrainer(SFTTrainer):
             raise ValueError("teacher_reference_noise_std must be finite and non-negative.")
         if not 0.0 <= reference_noise_on_prob <= 1.0:
             raise ValueError("reference_noise_on_prob must be between 0 and 1 inclusive.")
-        if not isfinite(teacher_reference_attn_bias_value):
-            raise ValueError("teacher_reference_attn_bias_value must be finite.")
+        if not isfinite(teacher_reference_attn_bias_start):
+            raise ValueError("teacher_reference_attn_bias_start must be finite.")
+        if teacher_ref_attn_bias_end is not None and not isfinite(teacher_ref_attn_bias_end):
+            raise ValueError("teacher_ref_attn_bias_end must be finite when specified.")
         if student_ref_attn_bias_start is not None:
             if not isfinite(student_ref_attn_bias_start) or not isfinite(student_ref_attn_bias_end):
                 raise ValueError("student_ref_attn_bias_start and student_ref_attn_bias_end must be finite.")
@@ -599,9 +602,16 @@ class OPSDTrainer(SFTTrainer):
         self.teacher_reference_noise_std = (
             teacher_reference_noise_std if teacher_reference_noise and reference_noise_on_prob > 0 else 0.0
         )
-        self.teacher_reference_attn_bias = (
-            float(teacher_reference_attn_bias_value) if teacher_reference_attn_bias else 0.0
+        self.teacher_reference_attn_bias_enabled = bool(teacher_reference_attn_bias)
+        self.teacher_reference_attn_bias_start = (
+            float(teacher_reference_attn_bias_start) if self.teacher_reference_attn_bias_enabled else 0.0
         )
+        self.teacher_ref_attn_bias_end = (
+            float(teacher_ref_attn_bias_end)
+            if (self.teacher_reference_attn_bias_enabled and teacher_ref_attn_bias_end is not None)
+            else self.teacher_reference_attn_bias_start
+        )
+        self.teacher_reference_attn_bias = self.teacher_reference_attn_bias_start
         self.student_ref_attn_bias_start = (
             float(student_ref_attn_bias_start) if student_ref_attn_bias_start is not None else None
         )
@@ -660,7 +670,7 @@ class OPSDTrainer(SFTTrainer):
                 teacher_guidance_mode=teacher_guidance_mode,
                 mask_teacher_reference=(
                     self.teacher_reference_noise_std > 0
-                    or self.teacher_reference_attn_bias != 0.0
+                    or self.teacher_reference_attn_bias_enabled
                     or self.student_ref_attn_bias_start is not None
                 ),
                 mask_teacher_meta=(self.teacher_meta_attn_bias != 0.0),
@@ -1464,6 +1474,19 @@ class OPSDTrainer(SFTTrainer):
                     if name in saved:
                         param.data = saved[name]
 
+    def _current_teacher_ref_attn_bias(self) -> float:
+        """Return current teacher reference attention bias (linearly annealed from start to end over max_steps)."""
+        if not self.teacher_reference_attn_bias_enabled:
+            return 0.0
+        if self.teacher_ref_attn_bias_end == self.teacher_reference_attn_bias_start:
+            return self.teacher_reference_attn_bias_start
+        total_steps = max(1, int(getattr(self.state, "max_steps", 0) or getattr(self.args, "max_steps", 1)))
+        step = int(getattr(self.state, "global_step", 0))
+        frac = min(max(step / max(total_steps - 1, 1), 0.0), 1.0)
+        return self.teacher_reference_attn_bias_start + frac * (
+            self.teacher_ref_attn_bias_end - self.teacher_reference_attn_bias_start
+        )
+
     def _current_student_ref_attn_bias(self) -> float | None:
         """Return current student reference attention bias, or None when unprivileged (disabled or post-anneal)."""
         if self.student_ref_attn_bias_start is None:
@@ -1568,11 +1591,12 @@ class OPSDTrainer(SFTTrainer):
                 teacher_adapter_context = nullcontext()
 
         teacher_4d_attention_mask = None
+        teacher_ref_bias = self._current_teacher_ref_attn_bias() if use_ref_this_step else 0.0
         if use_ref_this_step:
             t_input_ids = inputs["teacher_input_ids"]
             t_attention_mask = inputs["teacher_attention_mask"]
             t_prompt_len = teacher_prompt_len
-            if self.teacher_reference_attn_bias != 0.0 or self.teacher_meta_attn_bias != 0.0:
+            if teacher_ref_bias != 0.0 or self.teacher_meta_attn_bias != 0.0:
                 unwrapped_teacher = (
                     teacher_model
                     if self.external_teacher_model is not None
@@ -1585,6 +1609,7 @@ class OPSDTrainer(SFTTrainer):
                     t_prompt_len,
                     mask_dtype,
                     meta_mask=inputs.get("teacher_meta_mask"),
+                    ref_bias_override=teacher_ref_bias,
                 )
                 t_attention_mask = teacher_4d_attention_mask
         else:
@@ -1731,6 +1756,8 @@ class OPSDTrainer(SFTTrainer):
         if sft_loss is not None:
             self._metrics[mode]["sft_loss"].append(float(sft_loss.detach()))
         self._metrics[mode]["mixed_loss"].append(float(loss.detach()))
+        if self.teacher_reference_attn_bias_enabled and use_ref_this_step:
+            self._metrics[mode]["teacher_ref_bias"].append(float(teacher_ref_bias))
         if self.student_ref_attn_bias_start is not None:
             self._metrics[mode]["student_ref_active"].append(1.0 if student_ref_bias is not None else 0.0)
             if student_ref_bias is not None:
@@ -1791,7 +1818,7 @@ class OPSDTrainer(SFTTrainer):
     @contextmanager
     def _teacher_sdpa_attention(self, model):
         """Temporarily switch model attention to SDPA so a 4D additive reference/meta bias mask can be used."""
-        if self.teacher_reference_attn_bias == 0.0 and self.teacher_meta_attn_bias == 0.0:
+        if not self.teacher_reference_attn_bias_enabled and self.teacher_meta_attn_bias == 0.0:
             yield
             return
 

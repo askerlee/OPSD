@@ -299,6 +299,28 @@ class CustomScriptArguments(ScriptArguments):
             "when teacher_reference_attn_bias is enabled (e.g., -1.0, -2.0, -4.0)."
         },
     )
+    student_ref_attn_bias_start: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "If set (e.g. -2.5), enables a student reference-fading curriculum during loss scoring: "
+            "the student sees the reference prompt with this initial negative attention bias (rollouts stay "
+            "unprivileged), linearly annealing to student_ref_attn_bias_end over student_ref_anneal_ratio of "
+            "max_steps before dropping the reference completely."
+        },
+    )
+    student_ref_attn_bias_end: float = field(
+        default=-6.0,
+        metadata={
+            "help": "Final student reference attention bias at the end of the annealing window (e.g. -6.0)."
+        },
+    )
+    student_ref_anneal_ratio: float = field(
+        default=0.67,
+        metadata={
+            "help": "Fraction of max_steps over which student_ref_attn_bias anneals from start to end "
+            "before switching the student to pure unprivileged scoring (default 0.67)."
+        },
+    )
     teacher_meta_field: str = field(
         default="",
         metadata={
@@ -516,9 +538,14 @@ if __name__ == "__main__":
     )
     ent_gate_suffix = "_entgate" if script_args.teacher_entropy_gate else ""
     wr_suffix = f"_wrpos{script_args.wr_pos_weight:g}" if script_args.wr_pos_weight != 1.0 else ""
+    sref_suffix = (
+        f"_sref{script_args.student_ref_attn_bias_start:g}to{script_args.student_ref_attn_bias_end:g}r{script_args.student_ref_anneal_ratio:g}"
+        if script_args.student_ref_attn_bias_start is not None
+        else ""
+    )
     teacher_suffix = (
         f"{ext_teacher_suffix}{noref_suffix}{noise_suffix}{ref_bias_suffix}"
-        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}"
+        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}{sref_suffix}"
     )
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
@@ -605,6 +632,17 @@ if __name__ == "__main__":
                 "reference_noise_on_prob": script_args.reference_noise_on_prob,
                 "teacher_reference_attn_bias": script_args.teacher_reference_attn_bias,
                 "teacher_reference_attn_bias_value": script_args.teacher_reference_attn_bias_value,
+                "student_ref_attn_bias_start": script_args.student_ref_attn_bias_start,
+                "student_ref_attn_bias_end": (
+                    script_args.student_ref_attn_bias_end
+                    if script_args.student_ref_attn_bias_start is not None
+                    else None
+                ),
+                "student_ref_anneal_ratio": (
+                    script_args.student_ref_anneal_ratio
+                    if script_args.student_ref_attn_bias_start is not None
+                    else None
+                ),
                 "teacher_meta_field": script_args.teacher_meta_field or None,
                 "teacher_meta_attn_bias_value": (
                     script_args.teacher_meta_attn_bias_value if script_args.teacher_meta_field else None
@@ -639,9 +677,18 @@ if __name__ == "__main__":
     else:
         model_dtype = torch.bfloat16
 
+    student_attn_impl = model_args.attn_implementation or "flash_attention_2"
+    if script_args.student_ref_attn_bias_start is not None and student_attn_impl != "sdpa":
+        print(
+            f"Student ref-bias curriculum active ({script_args.student_ref_attn_bias_start:g} -> "
+            f"{script_args.student_ref_attn_bias_end:g}): switching student attn_implementation from "
+            f"{student_attn_impl!r} to 'sdpa' to support 4D attention masks with gradient checkpointing."
+        )
+        student_attn_impl = "sdpa"
+
     print(f"\n{'='*80}")
     print(f"Loading model with dtype: {model_dtype}")
-    print(f"Using attention implementation: {model_args.attn_implementation or 'flash_attention_2'}")
+    print(f"Using attention implementation: {student_attn_impl}")
     print(f"{'='*80}\n")
 
     # Keep training forwards from materializing KV cache. Generation methods
@@ -650,7 +697,7 @@ if __name__ == "__main__":
     model_kwargs = dict(
         revision=model_args.model_revision,
         trust_remote_code=model_args.trust_remote_code,
-        attn_implementation=model_args.attn_implementation or "flash_attention_2",
+        attn_implementation=student_attn_impl,
         torch_dtype=model_dtype,
     )
     quantization_config = get_quantization_config(model_args)
@@ -749,6 +796,9 @@ if __name__ == "__main__":
         reference_noise_on_prob=script_args.reference_noise_on_prob,
         teacher_reference_attn_bias=script_args.teacher_reference_attn_bias,
         teacher_reference_attn_bias_value=script_args.teacher_reference_attn_bias_value,
+        student_ref_attn_bias_start=script_args.student_ref_attn_bias_start,
+        student_ref_attn_bias_end=script_args.student_ref_attn_bias_end,
+        student_ref_anneal_ratio=script_args.student_ref_anneal_ratio,
         teacher_meta_field=script_args.teacher_meta_field,
         teacher_meta_attn_bias_value=script_args.teacher_meta_attn_bias_value,
     )

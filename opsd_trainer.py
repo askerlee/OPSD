@@ -555,6 +555,9 @@ class OPSDTrainer(SFTTrainer):
         reference_noise_on_prob: float = 1,
         teacher_reference_attn_bias: bool = False,
         teacher_reference_attn_bias_value: float = -1.0,
+        student_ref_attn_bias_start: float | None = None,
+        student_ref_attn_bias_end: float = -6.0,
+        student_ref_anneal_ratio: float = 0.67,
         teacher_meta_field: str = "",
         teacher_meta_attn_bias_value: float = 0.0,
     ):
@@ -564,6 +567,13 @@ class OPSDTrainer(SFTTrainer):
             raise ValueError("reference_noise_on_prob must be between 0 and 1 inclusive.")
         if not isfinite(teacher_reference_attn_bias_value):
             raise ValueError("teacher_reference_attn_bias_value must be finite.")
+        if student_ref_attn_bias_start is not None:
+            if not isfinite(student_ref_attn_bias_start) or not isfinite(student_ref_attn_bias_end):
+                raise ValueError("student_ref_attn_bias_start and student_ref_attn_bias_end must be finite.")
+            if not (0.0 <= student_ref_anneal_ratio <= 1.0):
+                raise ValueError(
+                    f"student_ref_anneal_ratio must be in [0, 1], got {student_ref_anneal_ratio}."
+                )
         if not isfinite(teacher_meta_attn_bias_value):
             raise ValueError("teacher_meta_attn_bias_value must be finite.")
         if teacher_meta_attn_bias_value != 0.0 and not teacher_meta_field:
@@ -592,6 +602,11 @@ class OPSDTrainer(SFTTrainer):
         self.teacher_reference_attn_bias = (
             float(teacher_reference_attn_bias_value) if teacher_reference_attn_bias else 0.0
         )
+        self.student_ref_attn_bias_start = (
+            float(student_ref_attn_bias_start) if student_ref_attn_bias_start is not None else None
+        )
+        self.student_ref_attn_bias_end = float(student_ref_attn_bias_end)
+        self.student_ref_anneal_ratio = float(student_ref_anneal_ratio)
         self.teacher_meta_field = teacher_meta_field
         self.teacher_meta_attn_bias = (
             float(teacher_meta_attn_bias_value) if teacher_meta_field else 0.0
@@ -644,7 +659,9 @@ class OPSDTrainer(SFTTrainer):
                 teacher_meta_field=teacher_meta_field,
                 teacher_guidance_mode=teacher_guidance_mode,
                 mask_teacher_reference=(
-                    self.teacher_reference_noise_std > 0 or self.teacher_reference_attn_bias != 0.0
+                    self.teacher_reference_noise_std > 0
+                    or self.teacher_reference_attn_bias != 0.0
+                    or self.student_ref_attn_bias_start is not None
                 ),
                 mask_teacher_meta=(self.teacher_meta_attn_bias != 0.0),
             )
@@ -1447,6 +1464,20 @@ class OPSDTrainer(SFTTrainer):
                     if name in saved:
                         param.data = saved[name]
 
+    def _current_student_ref_attn_bias(self) -> float | None:
+        """Return current student reference attention bias, or None when unprivileged (disabled or post-anneal)."""
+        if self.student_ref_attn_bias_start is None:
+            return None
+        total_steps = max(1, int(getattr(self.state, "max_steps", 0) or getattr(self.args, "max_steps", 1)))
+        anneal_steps = int(round(total_steps * self.student_ref_anneal_ratio))
+        step = int(getattr(self.state, "global_step", 0))
+        if anneal_steps <= 0 or step >= anneal_steps:
+            return None
+        frac = min(max(step / max(anneal_steps - 1, 1), 0.0), 1.0)
+        return self.student_ref_attn_bias_start + frac * (
+            self.student_ref_attn_bias_end - self.student_ref_attn_bias_start
+        )
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """
         Compute the self-distillation loss with memory-efficient log-prob extraction.
@@ -1459,14 +1490,40 @@ class OPSDTrainer(SFTTrainer):
         sampled_token_ids = inputs["student_input_ids"][:, student_prompt_len:]
         shifted_labels = inputs["labels"][:, student_prompt_len:]
 
-        # === STUDENT FORWARD - Extract log-probs immediately ===
-        outputs_student = model(
-            input_ids=inputs["student_input_ids"],
-            attention_mask=inputs["student_attention_mask"],
-        )
+        if self.alternate_teacher_reference:
+            call_idx = self._teacher_ref_call_count
+            self._teacher_ref_call_count += 1
+            use_ref_this_step = (call_idx % 2) == 1
+        else:
+            use_ref_this_step = self.teacher_use_reference
 
-        # Extract only what we need and convert to log-probs immediately
-        student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
+        student_ref_bias = self._current_student_ref_attn_bias() if use_ref_this_step else None
+
+        # === STUDENT FORWARD - Extract log-probs immediately ===
+        if student_ref_bias is not None:
+            unwrapped_student = self.accelerator.unwrap_model(model)
+            s_mask_dtype = unwrapped_student.get_input_embeddings().weight.dtype
+            student_4d_attention_mask = self._build_teacher_reference_biased_attention_mask(
+                inputs["teacher_attention_mask"],
+                inputs.get("teacher_reference_mask"),
+                teacher_prompt_len,
+                s_mask_dtype,
+                meta_mask=None,
+                ref_bias_override=student_ref_bias,
+                meta_bias_override=0.0,
+            )
+            outputs_student = model(
+                input_ids=inputs["teacher_input_ids"],
+                attention_mask=student_4d_attention_mask,
+            )
+            del student_4d_attention_mask
+            student_logits = outputs_student.logits[:, teacher_prompt_len - 1 : -1, :]
+        else:
+            outputs_student = model(
+                input_ids=inputs["student_input_ids"],
+                attention_mask=inputs["student_attention_mask"],
+            )
+            student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
 
         if self.use_thinking_machines_loss:
             # For reverse KL, we only need log-probs of sampled tokens
@@ -1509,13 +1566,6 @@ class OPSDTrainer(SFTTrainer):
                 teacher_adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
             else:
                 teacher_adapter_context = nullcontext()
-
-        if self.alternate_teacher_reference:
-            call_idx = self._teacher_ref_call_count
-            self._teacher_ref_call_count += 1
-            use_ref_this_step = (call_idx % 2) == 1
-        else:
-            use_ref_this_step = self.teacher_use_reference
 
         teacher_4d_attention_mask = None
         if use_ref_this_step:
@@ -1681,6 +1731,10 @@ class OPSDTrainer(SFTTrainer):
         if sft_loss is not None:
             self._metrics[mode]["sft_loss"].append(float(sft_loss.detach()))
         self._metrics[mode]["mixed_loss"].append(float(loss.detach()))
+        if self.student_ref_attn_bias_start is not None:
+            self._metrics[mode]["student_ref_active"].append(1.0 if student_ref_bias is not None else 0.0)
+            if student_ref_bias is not None:
+                self._metrics[mode]["student_ref_bias"].append(float(student_ref_bias))
 
         del opsd_loss
         if sft_loss is not None:
@@ -1774,14 +1828,18 @@ class OPSDTrainer(SFTTrainer):
         teacher_prompt_len: int,
         dtype: torch.dtype,
         meta_mask: torch.Tensor | None = None,
+        ref_bias_override: float | None = None,
+        meta_bias_override: float | None = None,
     ) -> torch.Tensor:
         """
         Build a [B, 1, T, T] additive attention mask matching causal + padding masks,
         plus optional uniform biases on (completion queries -> teacher_reference_mask keys)
         and (completion queries -> teacher_meta_mask keys).
         """
+        ref_bias = self.teacher_reference_attn_bias if ref_bias_override is None else float(ref_bias_override)
+        meta_bias = self.teacher_meta_attn_bias if meta_bias_override is None else float(meta_bias_override)
         batch_size, seq_len = attention_mask.shape
-        if self.teacher_reference_attn_bias != 0.0:
+        if ref_bias != 0.0:
             if reference_mask is None:
                 raise ValueError("Teacher reference attention bias requires teacher_reference_mask from the collator.")
             if reference_mask.shape[0] != batch_size or reference_mask.shape[1] > seq_len:
@@ -1789,7 +1847,7 @@ class OPSDTrainer(SFTTrainer):
                     f"teacher_reference_mask shape {tuple(reference_mask.shape)} is incompatible with "
                     f"teacher_attention_mask shape {tuple(attention_mask.shape)}."
                 )
-        if self.teacher_meta_attn_bias != 0.0:
+        if meta_bias != 0.0:
             if meta_mask is None:
                 raise ValueError("Teacher meta attention bias requires teacher_meta_mask from the collator.")
             if meta_mask.shape[0] != batch_size or meta_mask.shape[1] > seq_len:
@@ -1817,17 +1875,17 @@ class OPSDTrainer(SFTTrainer):
         q_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
         q_mask[q_start:] = True
 
-        if self.teacher_reference_attn_bias != 0.0:
+        if ref_bias != 0.0:
             k_ref = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
             k_ref[:, : reference_mask.shape[1]] = reference_mask.to(device=device, dtype=torch.bool)
             pair_mask = q_mask[None, None, :, None] & k_ref[:, None, None, :] & allowed
-            mask_4d = mask_4d + pair_mask.to(dtype) * self.teacher_reference_attn_bias
+            mask_4d = mask_4d + pair_mask.to(dtype) * ref_bias
 
-        if self.teacher_meta_attn_bias != 0.0:
+        if meta_bias != 0.0:
             k_meta = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
             k_meta[:, : meta_mask.shape[1]] = meta_mask.to(device=device, dtype=torch.bool)
             meta_pair_mask = q_mask[None, None, :, None] & k_meta[:, None, None, :] & allowed
-            mask_4d = mask_4d + meta_pair_mask.to(dtype) * self.teacher_meta_attn_bias
+            mask_4d = mask_4d + meta_pair_mask.to(dtype) * meta_bias
 
         return mask_4d
 

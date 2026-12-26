@@ -668,7 +668,8 @@ class OPSDTrainer(SFTTrainer):
         self._adapt_in_transition = False
         self._adapt_target_loss: float | None = None
         self._adapt_ema_loss: float | None = None
-        self._adapt_trans_ema: float | None = None
+        self._adapt_trans_losses: list[float] = []
+        self._adapt_transition_window: int = 3
         self._adapt_step_losses: list[float] = []
         self.teacher_meta_field = teacher_meta_field
         self.teacher_meta_attn_bias = (
@@ -1650,7 +1651,7 @@ class OPSDTrainer(SFTTrainer):
                 self._adapt_target_loss = self._adapt_ema_loss
             self._adapt_stage = next_stage
             self._adapt_in_transition = True
-            self._adapt_trans_ema = None
+            self._adapt_trans_losses.clear()
             if self.accelerator.is_main_process:
                 print(
                     f"[AdaptiveRef] Step {step}: entering stage {self._adapt_stage}/{n_st - 1} "
@@ -1660,25 +1661,27 @@ class OPSDTrainer(SFTTrainer):
             return
 
         if self._adapt_in_transition and self._adapt_target_loss is not None:
-            self._adapt_trans_ema = (
-                step_loss if self._adapt_trans_ema is None else (0.5 * self._adapt_trans_ema + 0.5 * step_loss)
-            )
+            self._adapt_trans_losses.append(step_loss)
+            if len(self._adapt_trans_losses) < self._adapt_transition_window:
+                return
+            trans_mean = sum(self._adapt_trans_losses) / len(self._adapt_trans_losses)
+            self._adapt_trans_losses.clear()
             s_bias = self._stage_student_biases[self._adapt_stage]
             min_allowed_t = max(self._adapt_teacher_bias_floor, s_bias + 0.25)
             threshold = self._adapt_target_loss * (1.0 + self.adaptive_loss_tol)
-            if self._adapt_trans_ema > threshold and self._adapt_teacher_bias > min_allowed_t + 1e-9:
+            if trans_mean > threshold and self._adapt_teacher_bias > min_allowed_t + 1e-9:
                 self._adapt_teacher_bias = max(min_allowed_t, round(self._adapt_teacher_bias - self.adaptive_teacher_bias_step, 4))
                 if self.accelerator.is_main_process:
                     print(
-                        f"[AdaptiveRef] Step {step} (transition): trans_ema={self._adapt_trans_ema:.5f} > "
+                        f"[AdaptiveRef] Step {step} (transition): mean({self._adapt_transition_window})={trans_mean:.5f} > "
                         f"thresh={threshold:.5f} -> T_bias={self._adapt_teacher_bias:g}"
                     )
             else:
                 self._adapt_in_transition = False
-                self._adapt_ema_loss = self._adapt_trans_ema
+                self._adapt_ema_loss = trans_mean
                 if self.accelerator.is_main_process:
                     print(
-                        f"[AdaptiveRef] Step {step}: transition done (trans_ema={self._adapt_trans_ema:.5f}, "
+                        f"[AdaptiveRef] Step {step}: transition done (mean({self._adapt_transition_window})={trans_mean:.5f}, "
                         f"target={self._adapt_target_loss:.5f}) -> locking T_bias={self._adapt_teacher_bias:g} "
                         f"for stage {self._adapt_stage}/{n_st - 1}"
                     )

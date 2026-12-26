@@ -300,10 +300,18 @@ class CustomScriptArguments(ScriptArguments):
         },
     )
     teacher_ref_attn_bias_end: Optional[float] = field(
-        default=-4.0,
+        default=-2.0,
         metadata={
             "help": "Final teacher reference attention logit bias at max_steps when teacher_reference_attn_bias is "
-            "enabled (default -4.0; set equal to teacher_reference_attn_bias_start for a fixed teacher bias)."
+            "enabled (default -4.0; set equal to teacher_reference_attn_bias_start for a fixed teacher bias). "
+            "When teacher_ref_attn_bias_random=True, defines the other endpoint of the Uniform sampling range."
+        },
+    )
+    teacher_ref_attn_bias_random: bool = field(
+        default=False,
+        metadata={
+            "help": "If True (with teacher_reference_attn_bias), sample teacher reference attention bias uniformly "
+            "from [min(start, end), max(start, end)] on each referenced microbatch instead of linearly annealing."
         },
     )
     student_ref_attn_bias_start: Optional[float] = field(
@@ -382,6 +390,24 @@ class CustomScriptArguments(ScriptArguments):
         metadata={
             "help": "Weight for supervised cross-entropy loss on input/output targets. "
             "This directly trains output tokens plus EOS and helps anchor short-answer format."
+        },
+    )
+    use_muon: bool = field(
+        default=False,
+        metadata={
+            "help": "Use PyTorch 2.9 Muon optimizer (orthogonalized Newton-Schulz updates on 2D weights, "
+            "with AdamW fallback for non-2D params) instead of AdamW."
+        },
+    )
+    muon_momentum: float = field(
+        default=0.95,
+        metadata={"help": "Momentum factor for Muon optimizer (default 0.95)."},
+    )
+    muon_adjust_lr_fn: str = field(
+        default="match_rms_adamw",
+        metadata={
+            "help": "Muon LR scaling rule: 'match_rms_adamw' (0.2 * sqrt(max(m, n)), default, matches AdamW LR) "
+            "or 'original' (sqrt(max(1, m / n)))."
         },
     )
 
@@ -525,7 +551,11 @@ if __name__ == "__main__":
     )
     if script_args.teacher_reference_attn_bias and script_args.teacher_use_reference:
         t_end = script_args.teacher_ref_attn_bias_end
-        if t_end is not None and t_end != script_args.teacher_reference_attn_bias_start:
+        if script_args.teacher_ref_attn_bias_random and t_end is not None and t_end != script_args.teacher_reference_attn_bias_start:
+            lo = min(script_args.teacher_reference_attn_bias_start, t_end)
+            hi = max(script_args.teacher_reference_attn_bias_start, t_end)
+            ref_bias_suffix = f"_refbiasrand{lo:g}to{hi:g}"
+        elif t_end is not None and t_end != script_args.teacher_reference_attn_bias_start:
             ref_bias_suffix = f"_refbias{script_args.teacher_reference_attn_bias_start:g}to{t_end:g}"
         else:
             ref_bias_suffix = f"_refbias{script_args.teacher_reference_attn_bias_start:g}"
@@ -553,9 +583,10 @@ if __name__ == "__main__":
         if script_args.student_ref_attn_bias_start is not None
         else ""
     )
+    muon_suffix = "_muon" if script_args.use_muon else ""
     teacher_suffix = (
         f"{ext_teacher_suffix}{noref_suffix}{noise_suffix}{ref_bias_suffix}"
-        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}{sref_suffix}"
+        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}{sref_suffix}{muon_suffix}"
     )
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
@@ -636,6 +667,9 @@ if __name__ == "__main__":
                 "ema_decay": script_args.ema_decay if script_args.use_ema_teacher else None,
                 "opsd_loss_weight": script_args.opsd_loss_weight,
                 "sft_loss_weight": script_args.sft_loss_weight,
+                "use_muon": script_args.use_muon,
+                "muon_momentum": script_args.muon_momentum if script_args.use_muon else None,
+                "muon_adjust_lr_fn": script_args.muon_adjust_lr_fn if script_args.use_muon else None,
                 "teacher_guidance_mode": script_args.teacher_guidance_mode,
                 "teacher_reference_noise": script_args.teacher_reference_noise,
                 "teacher_reference_noise_std": script_args.teacher_reference_noise_std,
@@ -646,6 +680,11 @@ if __name__ == "__main__":
                     script_args.teacher_ref_attn_bias_end
                     if script_args.teacher_reference_attn_bias
                     else None
+                ),
+                "teacher_ref_attn_bias_random": (
+                    script_args.teacher_ref_attn_bias_random
+                    if script_args.teacher_reference_attn_bias
+                    else False
                 ),
                 "student_ref_attn_bias_start": script_args.student_ref_attn_bias_start,
                 "student_ref_attn_bias_end": (
@@ -722,6 +761,20 @@ if __name__ == "__main__":
         model_kwargs["quantization_config"] = quantization_config
 
     training_args.model_init_kwargs = model_kwargs
+    if script_args.use_muon:
+        if training_args.gradient_checkpointing:
+            gc_kwargs = dict(training_args.gradient_checkpointing_kwargs or {})
+            gc_kwargs.setdefault("use_reentrant", False)
+            training_args.gradient_checkpointing_kwargs = gc_kwargs
+        if training_args.ddp_find_unused_parameters is None:
+            training_args.ddp_find_unused_parameters = False
+    if script_args.use_muon:
+        if training_args.gradient_checkpointing:
+            gc_kwargs = dict(training_args.gradient_checkpointing_kwargs or {})
+            gc_kwargs.setdefault("use_reentrant", False)
+            training_args.gradient_checkpointing_kwargs = gc_kwargs
+        if training_args.ddp_find_unused_parameters is None:
+            training_args.ddp_find_unused_parameters = False
 
     external_teacher_model = None
     if training_args.teacher_model_name_or_path:
@@ -805,6 +858,9 @@ if __name__ == "__main__":
         teacher_draft_field=script_args.teacher_draft_field,
         opsd_loss_weight=script_args.opsd_loss_weight,
         sft_loss_weight=script_args.sft_loss_weight,
+        use_muon=script_args.use_muon,
+        muon_momentum=script_args.muon_momentum,
+        muon_adjust_lr_fn=script_args.muon_adjust_lr_fn,
         teacher_guidance_mode=script_args.teacher_guidance_mode,
         teacher_reference_noise=script_args.teacher_reference_noise,
         teacher_reference_noise_std=script_args.teacher_reference_noise_std,
@@ -812,6 +868,7 @@ if __name__ == "__main__":
         teacher_reference_attn_bias=script_args.teacher_reference_attn_bias,
         teacher_reference_attn_bias_start=script_args.teacher_reference_attn_bias_start,
         teacher_ref_attn_bias_end=script_args.teacher_ref_attn_bias_end,
+        teacher_ref_attn_bias_random=script_args.teacher_ref_attn_bias_random,
         student_ref_attn_bias_start=script_args.student_ref_attn_bias_start,
         student_ref_attn_bias_end=script_args.student_ref_attn_bias_end,
         student_ref_anneal_ratio=script_args.student_ref_anneal_ratio,

@@ -22,6 +22,7 @@ GRAD_ACCUM="${GRAD_ACCUM:-$(( EFF_BS / (NUM_PROCESSES * PER_DEVICE_BS) ))}"
 if (( GRAD_ACCUM < 1 )); then
     GRAD_ACCUM=1
 fi
+ACCELERATE_CONFIG="${ACCELERATE_CONFIG:-accelerate.yaml}"
 for _arg in "$@"; do
     if [[ "$_arg" == "--alternate_teacher_reference" || "$_arg" == "--alternate-teacher-reference" ]]; then
         if (( GRAD_ACCUM < 2 )); then
@@ -30,12 +31,13 @@ for _arg in "$@"; do
                 PER_DEVICE_BS=$(( PER_DEVICE_BS / 2 ))
             fi
         fi
-        break
+    elif [[ "$_arg" == "--use_muon" || "$_arg" == "--use-muon" ]]; then
+        ACCELERATE_CONFIG="accelerate_ddp.yaml"
     fi
 done
 
 OPSD_EVAL_HANDOFF="$eval_handoff" accelerate launch \
-    --config_file accelerate.yaml \
+    --config_file "$ACCELERATE_CONFIG" \
     --num_processes "$NUM_PROCESSES" \
     --gradient_accumulation_steps "$GRAD_ACCUM" \
     --main_process_port "${MAIN_PROCESS_PORT:-12949}" \

@@ -549,6 +549,9 @@ class OPSDTrainer(SFTTrainer):
         teacher_draft_field: str = "",
         opsd_loss_weight: float = 1.0,
         sft_loss_weight: float = 0.0,
+        use_muon: bool = False,
+        muon_momentum: float = 0.95,
+        muon_adjust_lr_fn: str = "match_rms_adamw",
         teacher_guidance_mode: str = "exact",
         teacher_reference_noise: bool = False,
         teacher_reference_noise_std: float = 0.1,
@@ -556,6 +559,7 @@ class OPSDTrainer(SFTTrainer):
         teacher_reference_attn_bias: bool = False,
         teacher_reference_attn_bias_start: float = -2.0,
         teacher_ref_attn_bias_end: float | None = -4.0,
+        teacher_ref_attn_bias_random: bool = False,
         student_ref_attn_bias_start: float | None = None,
         student_ref_attn_bias_end: float = -6.0,
         student_ref_anneal_ratio: float = 0.67,
@@ -612,6 +616,7 @@ class OPSDTrainer(SFTTrainer):
             else self.teacher_reference_attn_bias_start
         )
         self.teacher_reference_attn_bias = self.teacher_reference_attn_bias_start
+        self.teacher_ref_attn_bias_random = bool(teacher_ref_attn_bias_random)
         self.student_ref_attn_bias_start = (
             float(student_ref_attn_bias_start) if student_ref_attn_bias_start is not None else None
         )
@@ -738,6 +743,16 @@ class OPSDTrainer(SFTTrainer):
         self.ema_decay = ema_decay
         self.opsd_loss_weight = opsd_loss_weight
         self.sft_loss_weight = sft_loss_weight
+        self.use_muon = bool(use_muon)
+        self.muon_momentum = float(muon_momentum)
+        self.muon_adjust_lr_fn = muon_adjust_lr_fn
+        if self.use_muon:
+            ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+            if ds_plugin is not None and getattr(ds_plugin, "zero_stage", 0) >= 1:
+                raise RuntimeError(
+                    "Muon requires intact 2D weight matrices, but DeepSpeed ZeRO flattens parameters to 1D. "
+                    "Launch with --config_file accelerate_ddp.yaml (or pass --use_muon to scripts/run_opsd_4b.sh)."
+                )
         self._ema_params = None  # lazily initialized on first optimizer step
 
         if self.opsd_loss_weight < 0 or self.sft_loss_weight < 0:
@@ -1474,10 +1489,55 @@ class OPSDTrainer(SFTTrainer):
                     if name in saved:
                         param.data = saved[name]
 
+    def create_optimizer(self):
+        if not self.use_muon:
+            return super().create_optimizer()
+        if self.optimizer is None:
+            from muon_optim import Muon
+
+            decay_parameters = self.get_decay_parameter_names(self.model)
+            optimizer_grouped_parameters = [
+                {
+                    "params": [
+                        p for n, p in self.model.named_parameters()
+                        if (n in decay_parameters and p.requires_grad)
+                    ],
+                    "weight_decay": self.args.weight_decay,
+                },
+                {
+                    "params": [
+                        p for n, p in self.model.named_parameters()
+                        if (n not in decay_parameters and p.requires_grad)
+                    ],
+                    "weight_decay": 0.0,
+                },
+            ]
+            optimizer_grouped_parameters = [g for g in optimizer_grouped_parameters if g["params"]]
+            self.optimizer = Muon(
+                optimizer_grouped_parameters,
+                lr=self.args.learning_rate,
+                weight_decay=self.args.weight_decay,
+                momentum=self.muon_momentum,
+                adjust_lr_fn=self.muon_adjust_lr_fn,
+            )
+            if self.accelerator.is_main_process:
+                n_2d = sum(1 for g in optimizer_grouped_parameters for p in g["params"] if p.ndim == 2)
+                n_other = sum(1 for g in optimizer_grouped_parameters for p in g["params"] if p.ndim != 2)
+                print(
+                    f"Using PyTorch 2.9 Muon optimizer (lr={self.args.learning_rate:g}, "
+                    f"momentum={self.muon_momentum:g}, adjust_lr_fn={self.muon_adjust_lr_fn!r}; "
+                    f"{n_2d} 2D tensors, {n_other} non-2D tensors)."
+                )
+        return self.optimizer
+
     def _current_teacher_ref_attn_bias(self) -> float:
-        """Return current teacher reference attention bias (linearly annealed from start to end over max_steps)."""
+        """Return current teacher reference attention bias (uniform random or linearly annealed start -> end)."""
         if not self.teacher_reference_attn_bias_enabled:
             return 0.0
+        if self.teacher_ref_attn_bias_random:
+            lo = min(self.teacher_reference_attn_bias_start, self.teacher_ref_attn_bias_end)
+            hi = max(self.teacher_reference_attn_bias_start, self.teacher_ref_attn_bias_end)
+            return random.uniform(lo, hi)
         if self.teacher_ref_attn_bias_end == self.teacher_reference_attn_bias_start:
             return self.teacher_reference_attn_bias_start
         total_steps = max(1, int(getattr(self.state, "max_steps", 0) or getattr(self.args, "max_steps", 1)))
@@ -1582,7 +1642,9 @@ class OPSDTrainer(SFTTrainer):
             teacher_model = self.external_teacher_model
             teacher_adapter_context = nullcontext()
         else:
-            teacher_model = model
+            ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+            is_zero3 = ds_plugin is not None and getattr(ds_plugin, "zero_stage", 0) == 3
+            teacher_model = model if is_zero3 else self.accelerator.unwrap_model(model)
             if self.use_ema_teacher:
                 teacher_adapter_context = self._ema_teacher_context(model)
             elif self.fixed_teacher and is_peft_model(model):
@@ -1656,13 +1718,16 @@ class OPSDTrainer(SFTTrainer):
 
         base_entropy = None
         if self.teacher_entropy_gate and use_ref_this_step and not self.use_thinking_machines_loss:
+            ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+            is_zero3 = ds_plugin is not None and getattr(ds_plugin, "zero_stage", 0) == 3
+            base_model = model if is_zero3 else self.accelerator.unwrap_model(model)
             base_ctx = (
                 self.accelerator.unwrap_model(model).disable_adapter()
                 if is_peft_model(model)
                 else nullcontext()
             )
             with torch.no_grad(), base_ctx:
-                outputs_base = model(
+                outputs_base = base_model(
                     input_ids=inputs["student_input_ids"],
                     attention_mask=inputs["student_attention_mask"],
                 )

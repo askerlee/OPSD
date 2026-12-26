@@ -1646,7 +1646,8 @@ class OPSDTrainer(SFTTrainer):
         next_stage = min(n_st - 1, int(step * n_st // total_steps))
 
         if next_stage > self._adapt_stage:
-            self._adapt_target_loss = self._adapt_ema_loss
+            if self._adapt_target_loss is None:
+                self._adapt_target_loss = self._adapt_ema_loss
             self._adapt_stage = next_stage
             self._adapt_in_transition = True
             self._adapt_trans_ema = None

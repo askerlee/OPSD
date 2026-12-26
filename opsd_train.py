@@ -336,6 +336,29 @@ class CustomScriptArguments(ScriptArguments):
             "before switching the student to pure unprivileged scoring (default 0.67)."
         },
     )
+    adaptive_ref_stages: int = field(
+        default=0,
+        metadata={
+            "help": "If >= 2, enables staged closed-loop KL-controlled curriculum: splits student_ref_attn_bias "
+            "(start -> end) into N constant stages, and at each stage transition steps teacher_ref_attn_bias down "
+            "by adaptive_teacher_bias_step until the EMA of opsd_loss matches the previous stage's steady loss."
+        },
+    )
+    adaptive_teacher_bias_step: float = field(
+        default=0.1,
+        metadata={"help": "Teacher ref-bias decrement per optimizer step during an adaptive stage transition (default 0.1)."},
+    )
+    adaptive_loss_ema_decay: float = field(
+        default=0.85,
+        metadata={"help": "EMA decay for steady-state opsd_loss tracking in adaptive_ref_stages mode (default 0.85)."},
+    )
+    adaptive_loss_tol: float = field(
+        default=0.1,
+        metadata={
+            "help": "Relative tolerance for stopping teacher bias decrease during a stage transition: "
+            "stops when transition_ema <= target_loss * (1 + tol) (default 0.1)."
+        },
+    )
     teacher_meta_field: str = field(
         default="",
         metadata={
@@ -584,9 +607,10 @@ if __name__ == "__main__":
         else ""
     )
     muon_suffix = "_muon" if script_args.use_muon else ""
+    adapt_suffix = f"_adapt{script_args.adaptive_ref_stages}s" if script_args.adaptive_ref_stages >= 2 else ""
     teacher_suffix = (
         f"{ext_teacher_suffix}{noref_suffix}{noise_suffix}{ref_bias_suffix}"
-        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}{sref_suffix}{muon_suffix}"
+        f"{meta_suffix}{clip_mode_suffix}{clip_min_suffix}{ent_gate_suffix}{wr_suffix}{sref_suffix}{adapt_suffix}{muon_suffix}"
     )
     if script_args.run_config:
         full_wandb_run_config = f"{script_args.run_config}{teacher_suffix}"
@@ -696,6 +720,16 @@ if __name__ == "__main__":
                     script_args.student_ref_anneal_ratio
                     if script_args.student_ref_attn_bias_start is not None
                     else None
+                ),
+                "adaptive_ref_stages": script_args.adaptive_ref_stages,
+                "adaptive_teacher_bias_step": (
+                    script_args.adaptive_teacher_bias_step if script_args.adaptive_ref_stages >= 2 else None
+                ),
+                "adaptive_loss_ema_decay": (
+                    script_args.adaptive_loss_ema_decay if script_args.adaptive_ref_stages >= 2 else None
+                ),
+                "adaptive_loss_tol": (
+                    script_args.adaptive_loss_tol if script_args.adaptive_ref_stages >= 2 else None
                 ),
                 "teacher_meta_field": script_args.teacher_meta_field or None,
                 "teacher_meta_attn_bias_value": (
@@ -872,6 +906,10 @@ if __name__ == "__main__":
         student_ref_attn_bias_start=script_args.student_ref_attn_bias_start,
         student_ref_attn_bias_end=script_args.student_ref_attn_bias_end,
         student_ref_anneal_ratio=script_args.student_ref_anneal_ratio,
+        adaptive_ref_stages=script_args.adaptive_ref_stages,
+        adaptive_teacher_bias_step=script_args.adaptive_teacher_bias_step,
+        adaptive_loss_ema_decay=script_args.adaptive_loss_ema_decay,
+        adaptive_loss_tol=script_args.adaptive_loss_tol,
         teacher_meta_field=script_args.teacher_meta_field,
         teacher_meta_attn_bias_value=script_args.teacher_meta_attn_bias_value,
     )

@@ -468,6 +468,17 @@ class _ChunkedPointwiseJSDLoss(torch.autograd.Function):
         return grad_student * scale, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
+class AdaptiveRefStageCallback(TrainerCallback):
+    """Update staged closed-loop student/teacher reference attention biases after each optimizer step."""
+
+    def __init__(self, trainer):
+        self.trainer = trainer
+
+    def on_step_end(self, args, state: TrainerState, control: TrainerControl, **kwargs):
+        if self.trainer.adaptive_ref_stages >= 2:
+            self.trainer._update_adaptive_ref_biases()
+
+
 class EMAUpdateCallback(TrainerCallback):
     """Update EMA teacher weights after each optimizer step."""
 
@@ -563,6 +574,10 @@ class OPSDTrainer(SFTTrainer):
         student_ref_attn_bias_start: float | None = None,
         student_ref_attn_bias_end: float = -6.0,
         student_ref_anneal_ratio: float = 0.67,
+        adaptive_ref_stages: int = 0,
+        adaptive_teacher_bias_step: float = 0.1,
+        adaptive_loss_ema_decay: float = 0.85,
+        adaptive_loss_tol: float = 0.1,
         teacher_meta_field: str = "",
         teacher_meta_attn_bias_value: float = 0.0,
     ):
@@ -622,6 +637,39 @@ class OPSDTrainer(SFTTrainer):
         )
         self.student_ref_attn_bias_end = float(student_ref_attn_bias_end)
         self.student_ref_anneal_ratio = float(student_ref_anneal_ratio)
+        self.adaptive_ref_stages = int(adaptive_ref_stages)
+        self.adaptive_teacher_bias_step = float(adaptive_teacher_bias_step)
+        self.adaptive_loss_ema_decay = float(adaptive_loss_ema_decay)
+        self.adaptive_loss_tol = float(adaptive_loss_tol)
+        if self.adaptive_ref_stages == 1 or self.adaptive_ref_stages < 0:
+            raise ValueError(f"adaptive_ref_stages must be 0 (disabled) or >= 2, got {self.adaptive_ref_stages}.")
+        if self.adaptive_ref_stages >= 2:
+            if not self.teacher_reference_attn_bias_enabled or self.student_ref_attn_bias_start is None:
+                raise ValueError(
+                    "adaptive_ref_stages >= 2 requires --teacher_reference_attn_bias and --student_ref_attn_bias_start."
+                )
+            if not isfinite(self.adaptive_teacher_bias_step) or self.adaptive_teacher_bias_step <= 0:
+                raise ValueError("adaptive_teacher_bias_step must be finite and > 0.")
+            if not (0.0 <= self.adaptive_loss_ema_decay < 1.0):
+                raise ValueError("adaptive_loss_ema_decay must be in [0, 1).")
+            if not isfinite(self.adaptive_loss_tol) or self.adaptive_loss_tol < 0:
+                raise ValueError("adaptive_loss_tol must be finite and >= 0.")
+            n_st = self.adaptive_ref_stages
+            self._stage_student_biases = [
+                self.student_ref_attn_bias_start
+                + i * (self.student_ref_attn_bias_end - self.student_ref_attn_bias_start) / (n_st - 1)
+                for i in range(n_st)
+            ]
+        else:
+            self._stage_student_biases = []
+        self._adapt_stage = 0
+        self._adapt_teacher_bias = self.teacher_reference_attn_bias_start
+        self._adapt_teacher_bias_floor = min(self.teacher_reference_attn_bias_start, self.teacher_ref_attn_bias_end)
+        self._adapt_in_transition = False
+        self._adapt_target_loss: float | None = None
+        self._adapt_ema_loss: float | None = None
+        self._adapt_trans_ema: float | None = None
+        self._adapt_step_losses: list[float] = []
         self.teacher_meta_field = teacher_meta_field
         self.teacher_meta_attn_bias = (
             float(teacher_meta_attn_bias_value) if teacher_meta_field else 0.0
@@ -774,6 +822,16 @@ class OPSDTrainer(SFTTrainer):
 
         if self.use_ema_teacher:
             self.add_callback(EMAUpdateCallback(self))
+        if self.adaptive_ref_stages >= 2:
+            self.add_callback(AdaptiveRefStageCallback(self))
+            if self.accelerator.is_main_process:
+                stages_str = ", ".join(f"{b:g}" for b in self._stage_student_biases)
+                print(
+                    f"Adaptive staged ref-bias curriculum enabled ({self.adaptive_ref_stages} stages): "
+                    f"S_stages=[{stages_str}], T_init={self._adapt_teacher_bias:g}, "
+                    f"T_floor={self._adapt_teacher_bias_floor:g}, T_step={self.adaptive_teacher_bias_step:g}, "
+                    f"tol={self.adaptive_loss_tol:g}."
+                )
             print(f"\n{'='*80}")
             print("EMA TEACHER MODE ENABLED")
             print(f"EMA decay: {self.ema_decay}")
@@ -1531,9 +1589,11 @@ class OPSDTrainer(SFTTrainer):
         return self.optimizer
 
     def _current_teacher_ref_attn_bias(self) -> float:
-        """Return current teacher reference attention bias (uniform random or linearly annealed start -> end)."""
+        """Return current teacher reference attention bias (adaptive staged, uniform random, or linear anneal)."""
         if not self.teacher_reference_attn_bias_enabled:
             return 0.0
+        if self.adaptive_ref_stages >= 2:
+            return self._adapt_teacher_bias
         if self.teacher_ref_attn_bias_random:
             lo = min(self.teacher_reference_attn_bias_start, self.teacher_ref_attn_bias_end)
             hi = max(self.teacher_reference_attn_bias_start, self.teacher_ref_attn_bias_end)
@@ -1551,6 +1611,8 @@ class OPSDTrainer(SFTTrainer):
         """Return current student reference attention bias, or None when unprivileged (disabled or post-anneal)."""
         if self.student_ref_attn_bias_start is None:
             return None
+        if self.adaptive_ref_stages >= 2:
+            return self._stage_student_biases[self._adapt_stage]
         total_steps = max(1, int(getattr(self.state, "max_steps", 0) or getattr(self.args, "max_steps", 1)))
         anneal_steps = int(round(total_steps * self.student_ref_anneal_ratio))
         step = int(getattr(self.state, "global_step", 0))
@@ -1560,6 +1622,65 @@ class OPSDTrainer(SFTTrainer):
         return self.student_ref_attn_bias_start + frac * (
             self.student_ref_attn_bias_end - self.student_ref_attn_bias_start
         )
+
+    def _update_adaptive_ref_biases(self) -> None:
+        """Update EMA opsd_loss and staged student/teacher biases once per optimizer step (synced across ranks)."""
+        if not self._adapt_step_losses:
+            return
+        local_mean = sum(self._adapt_step_losses) / len(self._adapt_step_losses)
+        self._adapt_step_losses.clear()
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            t = torch.tensor(local_mean, device=self.accelerator.device, dtype=torch.float32)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.AVG)
+            step_loss = float(t.item())
+        else:
+            step_loss = local_mean
+
+        d = self.adaptive_loss_ema_decay
+        self._adapt_ema_loss = step_loss if self._adapt_ema_loss is None else (d * self._adapt_ema_loss + (1.0 - d) * step_loss)
+
+        total_steps = max(1, int(getattr(self.state, "max_steps", 0) or getattr(self.args, "max_steps", 1)))
+        step = int(getattr(self.state, "global_step", 0))
+        n_st = self.adaptive_ref_stages
+        next_stage = min(n_st - 1, int(step * n_st // total_steps))
+
+        if next_stage > self._adapt_stage:
+            self._adapt_target_loss = self._adapt_ema_loss
+            self._adapt_stage = next_stage
+            self._adapt_in_transition = True
+            self._adapt_trans_ema = None
+            if self.accelerator.is_main_process:
+                print(
+                    f"[AdaptiveRef] Step {step}: entering stage {self._adapt_stage}/{n_st - 1} "
+                    f"(S_bias={self._stage_student_biases[self._adapt_stage]:g}, "
+                    f"T_bias={self._adapt_teacher_bias:g}, target_loss={self._adapt_target_loss:.5f})"
+                )
+            return
+
+        if self._adapt_in_transition and self._adapt_target_loss is not None:
+            self._adapt_trans_ema = (
+                step_loss if self._adapt_trans_ema is None else (0.5 * self._adapt_trans_ema + 0.5 * step_loss)
+            )
+            s_bias = self._stage_student_biases[self._adapt_stage]
+            min_allowed_t = max(self._adapt_teacher_bias_floor, s_bias + 0.25)
+            threshold = self._adapt_target_loss * (1.0 + self.adaptive_loss_tol)
+            if self._adapt_trans_ema > threshold and self._adapt_teacher_bias > min_allowed_t + 1e-9:
+                self._adapt_teacher_bias = max(min_allowed_t, round(self._adapt_teacher_bias - self.adaptive_teacher_bias_step, 4))
+                if self.accelerator.is_main_process:
+                    print(
+                        f"[AdaptiveRef] Step {step} (transition): trans_ema={self._adapt_trans_ema:.5f} > "
+                        f"thresh={threshold:.5f} -> T_bias={self._adapt_teacher_bias:g}"
+                    )
+            else:
+                self._adapt_in_transition = False
+                self._adapt_ema_loss = self._adapt_trans_ema
+                if self.accelerator.is_main_process:
+                    print(
+                        f"[AdaptiveRef] Step {step}: transition done (trans_ema={self._adapt_trans_ema:.5f}, "
+                        f"target={self._adapt_target_loss:.5f}) -> locking T_bias={self._adapt_teacher_bias:g} "
+                        f"for stage {self._adapt_stage}/{n_st - 1}"
+                    )
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """
@@ -1827,6 +1948,12 @@ class OPSDTrainer(SFTTrainer):
             self._metrics[mode]["student_ref_active"].append(1.0 if student_ref_bias is not None else 0.0)
             if student_ref_bias is not None:
                 self._metrics[mode]["student_ref_bias"].append(float(student_ref_bias))
+        if self.adaptive_ref_stages >= 2 and model.training and use_ref_this_step:
+            self._adapt_step_losses.append(float(opsd_loss.detach()))
+            self._metrics[mode]["adaptive_stage"].append(float(self._adapt_stage))
+            self._metrics[mode]["adaptive_in_transition"].append(1.0 if self._adapt_in_transition else 0.0)
+            if self._adapt_ema_loss is not None:
+                self._metrics[mode]["adaptive_ema_loss"].append(float(self._adapt_ema_loss))
 
         del opsd_loss
         if sft_loss is not None:
